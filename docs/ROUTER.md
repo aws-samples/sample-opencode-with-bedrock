@@ -676,6 +676,27 @@ Returns a presigned S3 URL for the installer package.
 
 The presigned URL is valid for 1 hour. The S3 object key is `downloads/opencode-installer.zip`.
 
+### GET /v1/update/release
+
+Returns the signed release manifest and its detached Ed25519 signature, verbatim from `downloads/release.json` and `downloads/release.json.sig`.
+
+**Response** (200):
+```json
+{
+  "manifest": "{\"version\":\"1.3.0\",\"environment\":\"dev\",\"zip_sha256\":\"...\",\"config_version\":24,\"config_patch_sha256\":\"...\"}\n",
+  "signature": "<base64 Ed25519 signature over the manifest bytes>"
+}
+```
+
+**Response** (404): no signed release has been published.
+
+`opencode-auth` verifies the signature against the public keys compiled into the binary before it trusts anything else:
+- `opencode-auth update` refuses a release that isn't newer than the installed version (no downgrade or replay), and checks the zip against `zip_sha256` before extracting it or running `install.sh`.
+- Config patches (`/v1/update/config`) are applied only when their exact bytes match `config_patch_sha256` and their `config_version` matches the manifest.
+- Both are refused if the manifest's `environment` differs from the one compiled into the binary.
+
+See [Update signing](../scripts/README.md#update-signing).
+
 ### GET /v1/update/config
 
 **Source**: `main.py:1618-1664`

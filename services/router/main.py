@@ -2149,14 +2149,17 @@ async def update_download_url(request):
 
         def _generate():
             s3 = boto3.client("s3", config=BotoConfig(signature_version="s3v4"))
-            return s3.generate_presigned_url(
-                "get_object",
-                Params={
-                    "Bucket": DISTRIBUTION_BUCKET,
-                    "Key": "downloads/opencode-installer.zip",
-                },
-                ExpiresIn=3600,
-            )
+
+            def _url(key):
+                return s3.generate_presigned_url(
+                    "get_object",
+                    Params={"Bucket": DISTRIBUTION_BUCKET, "Key": key},
+                    ExpiresIn=3600,
+                )
+
+            # The client checks the zip against the hash in the signed release
+            # manifest (GET /v1/update/release) before extracting it.
+            return _url("downloads/opencode-installer.zip")
 
         url = await loop.run_in_executor(_executor, _generate)
         return web.json_response({"download_url": url, "expires_in": 3600})
@@ -2222,6 +2225,46 @@ async def update_config(request: web.Request) -> web.Response:
         )
 
 
+async def update_release(request: web.Request) -> web.Response:
+    """Return the signed release manifest and its detached signature.
+
+    release.json binds the latest version to the SHA-256 of the installer zip
+    and config patch. Clients verify the Ed25519 signature with their compiled-in
+    public keys before trusting any of it. Both objects are returned verbatim:
+    the signature covers the exact manifest bytes.
+    """
+    if not DISTRIBUTION_BUCKET:
+        return web.json_response(
+            {"error": {"message": "Distribution bucket not configured", "type": "server_error"}},
+            status=500,
+        )
+
+    loop = asyncio.get_event_loop()
+    try:
+
+        def _fetch():
+            s3 = boto3.client("s3", config=BotoConfig(signature_version="s3v4"))
+
+            def _get(key):
+                return s3.get_object(Bucket=DISTRIBUTION_BUCKET, Key=key)["Body"].read().decode("utf-8")
+
+            return _get("downloads/release.json"), _get("downloads/release.json.sig")
+
+        manifest, signature = await loop.run_in_executor(_executor, _fetch)
+        return web.json_response({"manifest": manifest, "signature": signature.strip()})
+    except Exception as e:
+        if "NoSuchKey" in str(e):
+            return web.json_response(
+                {"error": {"message": "No signed release published yet", "type": "not_found"}},
+                status=404,
+            )
+        log.error("Failed to fetch release manifest", extra={"error": str(e)})
+        return web.json_response(
+            {"error": {"message": "Failed to fetch release manifest", "type": "server_error"}},
+            status=500,
+        )
+
+
 # Create application
 app = web.Application(
     client_max_size=50
@@ -2243,6 +2286,7 @@ app.router.add_get("/v1/api-keys", list_api_keys)
 app.router.add_delete("/v1/api-keys/{key_prefix}", revoke_api_key)
 # Update management endpoints (JWT-protected via ALB rule)
 app.router.add_get("/v1/update/download-url", update_download_url)
+app.router.add_get("/v1/update/release", update_release)
 app.router.add_get("/v1/update/config", update_config)
 app.on_shutdown.append(on_shutdown)
 

@@ -82,7 +82,7 @@ This:
 
 The config patch is built by `scripts/build_config_patch.py` (tests: `python3 -m unittest discover -s scripts -p 'test_*.py'`). For each provider it emits `set_deep` entries for every model, the provider `options`, and the provider `npm` package. Provider fields outside those are **not** propagated to existing installs. If you add another provider-level field users need, extend the builder and its tests.
 
-**Important:** Always pass `--version` to avoid publishing `dev` binaries that break the config-patch system.
+**Important:** Always pass `--version`. A `dev` publish (no `--version`) doesn't sign a release, and it leaves the published `config-patch.json` and `release.json` unchanged, so **model and config changes don't reach clients**. Only a versioned publish signs a new release manifest that clients accept (see [Update signing](../scripts/README.md#update-signing)).
 
 To find the current version:
 ```bash
@@ -157,7 +157,7 @@ GOPROXY=direct ./scripts/publish-distribution.sh --version X.Y.Z
 
 ### deploy.sh distribution overwrites versioned binaries
 
-`./scripts/deploy.sh distribution` calls `publish-distribution.sh` internally **without `--version`**, which publishes `dev` binaries. Always re-run the publish script with `--version` after a distribution CDK deploy:
+`./scripts/deploy.sh distribution` calls `publish-distribution.sh` internally **without `--version`**. That publishes `dev` binaries and delivers no config change: the signed release and config patch stay as they were. Always re-run the publish script with `--version` after a distribution CDK deploy:
 
 ```bash
 ./scripts/deploy.sh distribution

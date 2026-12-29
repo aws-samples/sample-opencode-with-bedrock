@@ -453,13 +453,44 @@ force_ecs_redeployment() {
 
 # ─── Distribution Assets ─────────────────────────────────
 
+# Make sure the update-signing secret exists before publishing. Without it
+# publish-distribution.sh stops (and, under set -e, so would this script).
+ensure_update_signing_secret() {
+    local secret_id="opencode/${ENVIRONMENT}/update-signing-key"
+    if aws secretsmanager describe-secret --secret-id "$secret_id" >/dev/null 2>&1; then
+        return 0
+    fi
+
+    log_warning "Update-signing secret $secret_id not found."
+    log_info "opencode-auth only installs updates and config patches signed with this key."
+    local create_answer="n"
+    read -r -p "$(echo -e "${YELLOW}[PROMPT]${NC} Create a new signing key in Secrets Manager now? (y/N): ")" create_answer
+    if [[ ! "$create_answer" =~ ^[Yy]$ ]]; then
+        log_error "Create it first (see scripts/README.md, 'Update signing'), then re-run."
+        return 1
+    fi
+
+    local key_json
+    key_json=$(cd "$PROJECT_DIR/auth/opencode-auth" && go run ./cmd/sign-update keygen) || {
+        log_error "Could not generate a signing key (is Go installed?)"
+        return 1
+    }
+    printf '%s' "$key_json" | \
+        aws secretsmanager create-secret \
+            --name "$secret_id" \
+            --description "opencode-auth update signing key" \
+            --secret-string file:///dev/stdin >/dev/null
+    log_success "Created $secret_id"
+}
+
 # Publish distribution assets to S3 using the existing publish script
 publish_distribution_assets() {
     log_info "======================================"
     log_info "Publishing Distribution Assets to S3"
     log_info "======================================"
 
-    "$SCRIPT_DIR/publish-distribution.sh" --profile "${AWS_PROFILE:-default}" --region "$AWS_REGION"
+    ensure_update_signing_secret
+    "$SCRIPT_DIR/publish-distribution.sh" --profile "${AWS_PROFILE:-default}" --region "$AWS_REGION" --environment "$ENVIRONMENT"
 }
 
 # ─── Share Feature ────────────────────────────────────────

@@ -15,6 +15,12 @@ MINIMUM_VERSION=""
 CONFIG_VERSION=""
 CRITICAL="false"
 MESSAGE=""
+# Secrets Manager secret holding the Ed25519 update-signing key (see usage)
+SIGNING_SECRET_ID="${SIGNING_SECRET_ID:-}"
+# Extra public keys to accept (comma-separated base64), e.g. the next key
+# before a rotation. The current key, derived from the secret, is always included.
+EXTRA_PUBLIC_KEYS="${EXTRA_PUBLIC_KEYS:-}"
+ALLOW_UNSIGNED="false"
 
 # Colors for output
 RED='\033[0;31m'
@@ -43,7 +49,26 @@ Options:
     --config-version N             Config patch version number (integer)
     --critical                     Mark this release as critical (security fix)
     --message MESSAGE              Release message shown to users
+    --signing-secret-id ID         Secrets Manager secret with the update-signing key
+                                   (default: opencode/<environment>/update-signing-key)
+    --extra-public-keys KEYS       Comma-separated base64 public keys to also compile in
+                                   (ship the next key ahead of a rotation)
+    --allow-unsigned               Publish without a signing key. Binaries built this way
+                                   refuse to self-update; users reinstall manually.
     --help                         Show this help message
+
+Update signing:
+    The script signs release.json, which binds the version to the SHA-256 of
+    the installer zip and config patch. opencode-auth verifies it before it
+    installs an update or applies a config patch. Create the key once per
+    environment:
+
+        go -C auth/opencode-auth run ./cmd/sign-update keygen | \\
+          aws secretsmanager create-secret --name opencode/<environment>/update-signing-key \\
+            --description "opencode-auth update signing key" --secret-string file:///dev/stdin
+
+    The public key is derived from the secret and compiled into the binaries,
+    so rotating the secret requires users to reinstall once.
 
 Examples:
     $(basename "$0") --profile opencode
@@ -82,6 +107,18 @@ while [[ $# -gt 0 ]]; do
             ;;
         --critical)
             CRITICAL="true"
+            shift
+            ;;
+        --signing-secret-id)
+            SIGNING_SECRET_ID="$2"
+            shift 2
+            ;;
+        --extra-public-keys)
+            EXTRA_PUBLIC_KEYS="$2"
+            shift 2
+            ;;
+        --allow-unsigned)
+            ALLOW_UNSIGNED="true"
             shift
             ;;
         --message)
@@ -127,7 +164,7 @@ build_binaries() {
     print_info "Building opencode-auth binaries..."
 
     local go_dir="$PROJECT_ROOT/auth/opencode-auth"
-    local ldflags="-s -w -X main.version=${VERSION}"
+    local ldflags="-s -w -X main.version=${VERSION} -X main.updatePublicKeys=${UPDATE_PUBLIC_KEYS} -X main.releaseEnvironment=${ENVIRONMENT}"
 
     local targets=(
         "darwin:amd64"
@@ -169,6 +206,47 @@ echo "Configuration:"
 echo "  Profile: $PROFILE"
 echo "  Region:  $REGION"
 echo "  Version: $VERSION"
+echo ""
+
+# Build the signing tool once.
+SIGN_TOOL="$(mktemp -d)/sign-update"
+trap 'rm -rf "$(dirname "$SIGN_TOOL")"' EXIT
+(cd "$PROJECT_ROOT/auth/opencode-auth" && go build -o "$SIGN_TOOL" ./cmd/sign-update)
+
+# Load the update-signing key. The public key is derived from it so the
+# binaries and the signature can never disagree.
+SIGNING_SECRET_ID="${SIGNING_SECRET_ID:-opencode/${ENVIRONMENT}/update-signing-key}"
+SIGNING_KEY=""
+UPDATE_PUBLIC_KEYS=""
+print_info "Loading update-signing key from Secrets Manager ($SIGNING_SECRET_ID)..."
+SECRET_ERR=$(mktemp)
+if SIGNING_KEY=$(aws secretsmanager get-secret-value \
+        --secret-id "$SIGNING_SECRET_ID" \
+        --profile "$PROFILE" \
+        --region "$REGION" \
+        --query SecretString --output text 2>"$SECRET_ERR") && [[ -n "$SIGNING_KEY" ]]; then
+    CURRENT_PUBLIC_KEY=$(printf '%s' "$SIGNING_KEY" | "$SIGN_TOOL" pubkey)
+    UPDATE_PUBLIC_KEYS="$CURRENT_PUBLIC_KEY${EXTRA_PUBLIC_KEYS:+,$EXTRA_PUBLIC_KEYS}"
+    # Fail before building anything: a malformed key would ship binaries that
+    # can never self-update or apply config patches.
+    if ! printf '%s' "$SIGNING_KEY" | "$SIGN_TOOL" check-keys "$UPDATE_PUBLIC_KEYS" >/dev/null; then
+        print_error "Invalid public key list (check --extra-public-keys)."
+        exit 1
+    fi
+    echo "  Signing with public key: $CURRENT_PUBLIC_KEY"
+    [[ -n "$EXTRA_PUBLIC_KEYS" ]] && echo "  Also accepting: $EXTRA_PUBLIC_KEYS"
+elif [[ "$ALLOW_UNSIGNED" == "true" ]]; then
+    SIGNING_KEY=""
+    print_warning "  No signing key ($(tr -d '\n' < "$SECRET_ERR" | cut -c1-200))."
+    print_warning "  Publishing UNSIGNED. These binaries refuse self-update and config patches."
+else
+    print_error "Could not read signing secret $SIGNING_SECRET_ID:"
+    sed 's/^/    /' "$SECRET_ERR" >&2
+    echo "Create it once (see --help, 'Update signing'), or pass --allow-unsigned."
+    rm -f "$SECRET_ERR"
+    exit 1
+fi
+rm -f "$SECRET_ERR"
 echo ""
 
 # Step 0: Build binaries from source
@@ -325,33 +403,8 @@ echo ""
 echo "  Created: $ZIP_PATH ($ZIP_SIZE)"
 echo ""
 
-# Step 2: Upload to S3
-print_info "Step 2: Uploading to S3..."
-
-# Create downloads prefix if needed
-echo "  Uploading $ZIP_NAME..."
-aws s3 cp "$ZIP_PATH" "s3://$BUCKET/downloads/$ZIP_NAME" \
-    --profile "$PROFILE" \
-    --region "$REGION" \
-    --content-type "application/zip"
-
-# Upload individual binaries (for direct download from landing page)
-echo "  Uploading individual binaries..."
-for binary in "$ASSETS_DIR"/opencode-auth-*; do
-    # Skip checksum files
-    [[ "$binary" == *.sha256 ]] && continue
-    [[ ! -f "$binary" ]] && continue
-
-    filename=$(basename "$binary")
-    echo "    $filename"
-    aws s3 cp "$binary" "s3://$BUCKET/downloads/$filename" \
-        --profile "$PROFILE" \
-        --region "$REGION" \
-        --content-type "application/octet-stream"
-done
-
-# Step 3: Generate and upload config-patch.json from opencode.json
-print_info "Step 3: Generating config-patch.json from opencode.json..."
+# Step 2: Generate config-patch.json from opencode.json (not uploaded yet)
+print_info "Step 2: Generating config-patch.json from opencode.json..."
 
 # Determine config_version: use --config-version if set, otherwise read from
 # existing config-patch.json on S3 and auto-increment
@@ -381,17 +434,103 @@ CONFIG_PATCH_JSON=$(python3 "$SCRIPT_DIR/build_config_patch.py" \
     --oidc-issuer "$OIDC_ISSUER" \
     --web-domain "$WEB_DOMAIN")
 
-echo "$CONFIG_PATCH_JSON" | aws s3 cp - "s3://$BUCKET/downloads/config-patch.json" \
-    --profile "$PROFILE" \
-    --region "$REGION" \
-    --content-type "application/json"
-
+CONFIG_PATCH_PATH="$ASSETS_DIR/config-patch.json"
+printf '%s\n' "$CONFIG_PATCH_JSON" > "$CONFIG_PATCH_PATH"
 MODEL_COUNT=$(echo "$CONFIG_PATCH_JSON" | python3 -c "import sys,json; p=json.load(sys.stdin); print(len([k for k in p['patches']['opencode.json']['set_deep'] if k.startswith('provider.') and '.models.' in k]))" 2>/dev/null || echo "?")
-echo "  config-patch.json uploaded (config_version: $CONFIG_VERSION, models: $MODEL_COUNT)"
+echo "  config-patch.json built (config_version: $CONFIG_VERSION, models: $MODEL_COUNT)"
 echo ""
 
-# Step 4: Generate and upload version.json manifest
-print_info "Step 4: Publishing version manifest..."
+# Step 3: Sign the release manifest BEFORE anything is uploaded, so a signing
+# failure never leaves new binaries or artifacts in the bucket.
+print_info "Step 3: Signing release manifest..."
+RELEASE_PATH="$ASSETS_DIR/release.json"
+rm -f "$RELEASE_PATH" "${RELEASE_PATH}.sig"
+PUBLISH_MANIFEST="false"
+KEEP_SIGNED_RELEASE="false"
+if [[ -z "$SIGNING_KEY" ]]; then
+    print_warning "  Unsigned publish: no release manifest."
+elif [[ "$VERSION" == "dev" ]]; then
+    # A "dev" build has no comparable version; signing it would replace the
+    # real release manifest and make every client refuse self-update. Also
+    # keep the published config patch: overwriting it would no longer match
+    # the signed manifest, and clients would apply no patch at all.
+    KEEP_SIGNED_RELEASE="true"
+    print_warning "  VERSION=dev: leaving the published release.json, config-patch.json and installer zip unchanged."
+    print_warning "  Config and model changes reach clients only with a versioned publish (--version X.Y.Z)."
+else
+    echo "  v${VERSION}, environment ${ENVIRONMENT}, config_version ${CONFIG_VERSION}"
+    "$SIGN_TOOL" manifest "$VERSION" "$ZIP_PATH" "$CONFIG_VERSION" "$CONFIG_PATCH_PATH" "$ENVIRONMENT" > "$RELEASE_PATH"
+    printf '%s' "$SIGNING_KEY" | "$SIGN_TOOL" sign "$RELEASE_PATH" > "${RELEASE_PATH}.sig"
+    "$SIGN_TOOL" verify "$UPDATE_PUBLIC_KEYS" "$RELEASE_PATH" "${RELEASE_PATH}.sig" >/dev/null
+    PUBLISH_MANIFEST="true"
+    print_success "  Release manifest signature verified"
+fi
+unset SIGNING_KEY
+echo ""
+
+# Step 4: Upload to S3
+print_info "Step 4: Uploading to S3..."
+
+# A signed dev publish keeps the published zip, so it still matches the
+# zip_sha256 in the signed release.json and self-update keeps working.
+if [[ "$KEEP_SIGNED_RELEASE" == "true" ]]; then
+    echo "  Skipping $ZIP_NAME (dev publish keeps the signed release installable)"
+else
+    echo "  Uploading $ZIP_NAME..."
+    aws s3 cp "$ZIP_PATH" "s3://$BUCKET/downloads/$ZIP_NAME" \
+        --profile "$PROFILE" \
+        --region "$REGION" \
+        --content-type "application/zip"
+fi
+
+# Upload individual binaries (for direct download from landing page)
+echo "  Uploading individual binaries..."
+for binary in "$ASSETS_DIR"/opencode-auth-*; do
+    # Skip checksum files
+    [[ "$binary" == *.sha256 ]] && continue
+    [[ ! -f "$binary" ]] && continue
+
+    filename=$(basename "$binary")
+    echo "    $filename"
+    aws s3 cp "$binary" "s3://$BUCKET/downloads/$filename" \
+        --profile "$PROFILE" \
+        --region "$REGION" \
+        --content-type "application/octet-stream"
+done
+
+if [[ "$KEEP_SIGNED_RELEASE" == "true" ]]; then
+    echo "  Skipping config-patch.json (dev publish keeps the signed one)"
+else
+    echo "  Uploading config-patch.json..."
+    aws s3 cp "$CONFIG_PATCH_PATH" "s3://$BUCKET/downloads/config-patch.json" \
+        --profile "$PROFILE" \
+        --region "$REGION" \
+        --content-type "application/json"
+fi
+
+# The zip, patch and manifest are separate S3 objects, so a client checking
+# mid-publish can see a mismatched set and refuse the update. That fails
+# safe; the next check succeeds. The manifest goes last.
+if [[ "$PUBLISH_MANIFEST" == "true" ]]; then
+    for f in release.json release.json.sig; do
+        echo "  Uploading $f..."
+        aws s3 cp "$ASSETS_DIR/$f" "s3://$BUCKET/downloads/$f" \
+            --profile "$PROFILE" \
+            --region "$REGION" \
+            --content-type "application/json"
+    done
+elif [[ -z "${CURRENT_PUBLIC_KEY:-}" ]]; then
+    # Unsigned publish: don't leave a previous signed manifest next to
+    # unsigned artifacts.
+    for f in release.json release.json.sig; do
+        aws s3 rm "s3://$BUCKET/downloads/$f" --profile "$PROFILE" --region "$REGION" >/dev/null 2>&1 || true
+    done
+    print_warning "  Removed any previous release.json / release.json.sig"
+fi
+echo ""
+
+# Step 5: Generate and upload version.json manifest
+print_info "Step 5: Publishing version manifest..."
 
 if [[ "$VERSION" != "dev" ]]; then
     # Determine minimum version: use --minimum-version if set, otherwise try to read
@@ -448,8 +587,12 @@ print(json.dumps(manifest, indent=2))
     if [[ -n "$MESSAGE" ]]; then
         echo "    message:        $MESSAGE"
     fi
+elif [[ "$KEEP_SIGNED_RELEASE" == "true" ]]; then
+    # Signed dev publish: the config patch wasn't uploaded, so don't advertise
+    # a new config_version either.
+    echo "  version.json unchanged (dev publish)"
 else
-    # Even for dev, update config_version in existing version.json so config patches get picked up
+    # Unsigned dev publish: update config_version in existing version.json so config patches get picked up
     EXISTING_MANIFEST=$(aws s3 cp "s3://$BUCKET/downloads/version.json" - \
         --profile "$PROFILE" \
         --region "$REGION" 2>/dev/null || echo "")

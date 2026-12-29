@@ -13,6 +13,7 @@ type SuppressionState struct {
 	DismissedAt       string `json:"dismissed_at,omitempty"`
 	CheckDisabled     bool   `json:"check_disabled,omitempty"`
 	LastConfigVersion int    `json:"last_config_version,omitempty"`
+	LastConfigSkip    string `json:"last_config_skip,omitempty"`
 }
 
 const (
@@ -120,4 +121,16 @@ func RecordConfigVersion(configVersion int) error {
 	state := LoadSuppression()
 	state.LastConfigVersion = configVersion
 	return SaveSuppression(state)
+}
+
+// RecordConfigSkip stores why the last config patch was skipped ("" clears it)
+// and reports whether the reason is new, so callers can print it only once.
+func RecordConfigSkip(reason string) bool {
+	state := LoadSuppression()
+	if state.LastConfigSkip == reason {
+		return false
+	}
+	state.LastConfigSkip = reason
+	_ = SaveSuppression(state)
+	return true
 }

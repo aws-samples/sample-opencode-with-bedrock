@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -124,6 +125,31 @@ func GetRelease(proxyURL string, keys []ed25519.PublicKey, currentVersion string
 		return nil, fmt.Errorf("signed release %s is not newer than installed %s; refusing downgrade", rel.Version, currentVersion)
 	}
 	return rel, nil
+}
+
+// ErrPatchAlreadyApplied means the signed config_version has already been
+// applied on this machine; it is not a failure.
+var ErrPatchAlreadyApplied = errors.New("config patch already applied")
+
+// VerifyPatch decides whether a fetched config patch may be applied. It must
+// match the signed release exactly (bytes and config_version), belong to this
+// build's environment, and be newer than the last version applied here.
+func VerifyPatch(rel *signing.Release, raw []byte, patchConfigVersion, lastApplied int, environment string) error {
+	if err := rel.CheckEnvironment(environment); err != nil {
+		return err
+	}
+	if err := rel.CheckConfigPatch(raw); err != nil {
+		return err
+	}
+	if patchConfigVersion != rel.ConfigVersion {
+		return fmt.Errorf("config patch version %d does not match signed release (%d)", patchConfigVersion, rel.ConfigVersion)
+	}
+	// version.json is unsigned; re-check the signed config_version so a
+	// replayed older release can't re-apply an older patch.
+	if rel.ConfigVersion <= lastApplied {
+		return ErrPatchAlreadyApplied
+	}
+	return nil
 }
 
 // VerifyAndInstall reads the downloaded zip once, checks it against the hash

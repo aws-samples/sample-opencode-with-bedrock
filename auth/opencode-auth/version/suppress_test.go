@@ -252,3 +252,22 @@ func TestLoadSuppression_NoFile(t *testing.T) {
 		t.Error("LoadSuppression() should return zero-value state when file doesn't exist")
 	}
 }
+
+func TestRecordConfigSkip(t *testing.T) {
+	withTempSuppressionDir(t)
+	if !RecordConfigSkip("no key") {
+		t.Fatal("first occurrence of a reason should be reported")
+	}
+	if RecordConfigSkip("no key") {
+		t.Fatal("repeated reason should not be reported")
+	}
+	if !RecordConfigSkip("hash mismatch") {
+		t.Fatal("a new reason should be reported")
+	}
+	if !RecordConfigSkip("") {
+		t.Fatal("clearing should report a change")
+	}
+	if !RecordConfigSkip("hash mismatch") {
+		t.Fatal("reason after a clear should be reported again")
+	}
+}

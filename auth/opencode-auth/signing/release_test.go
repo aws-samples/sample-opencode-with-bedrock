@@ -68,3 +68,19 @@ func TestVerifyRelease(t *testing.T) {
 		t.Fatal("expected error when config_patch_sha256 is absent")
 	}
 }
+
+func TestCheckEnvironment(t *testing.T) {
+	r := Release{Environment: "dev"}
+	if err := r.CheckEnvironment("dev"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.CheckEnvironment(""); err != nil {
+		t.Fatal("a build without an environment should accept any release")
+	}
+	if err := r.CheckEnvironment("prod"); err == nil {
+		t.Fatal("expected dev release to be refused by a prod build")
+	}
+	if err := (&Release{}).CheckEnvironment("prod"); err == nil {
+		t.Fatal("expected a release without an environment to be refused by a prod build")
+	}
+}

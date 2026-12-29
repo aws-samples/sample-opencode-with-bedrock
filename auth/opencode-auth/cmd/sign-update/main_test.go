@@ -125,3 +125,18 @@ func TestReadPrivateKeyErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckKeys(t *testing.T) {
+	kp, secret := keygen(t)
+	next, _ := keygen(t)
+	var out bytes.Buffer
+	if err := run([]string{"check-keys", kp.PublicKey + "," + next.PublicKey}, strings.NewReader(secret), &out); err != nil {
+		t.Fatalf("valid list: %v", err)
+	}
+	if err := run([]string{"check-keys", next.PublicKey}, strings.NewReader(secret), &out); err == nil {
+		t.Fatal("expected failure when the signing key is missing from the list")
+	}
+	if err := run([]string{"check-keys", kp.PublicKey + ",typo!"}, strings.NewReader(secret), &out); err == nil {
+		t.Fatal("expected failure for a malformed extra key")
+	}
+}

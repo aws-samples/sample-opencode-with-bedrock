@@ -14,9 +14,20 @@ import (
 // signature can't be reused for other bytes or replayed for an older version.
 type Release struct {
 	Version           string `json:"version"`
+	Environment       string `json:"environment,omitempty"`
 	ZipSHA256         string `json:"zip_sha256"`
 	ConfigVersion     int    `json:"config_version"`
 	ConfigPatchSHA256 string `json:"config_patch_sha256,omitempty"`
+}
+
+// CheckEnvironment rejects a release signed for a different environment, so
+// a dev release can't be replayed in prod when both share a signing key.
+// An empty want (binary built without an environment) accepts any release.
+func (r *Release) CheckEnvironment(want string) error {
+	if want == "" || r.Environment == want {
+		return nil
+	}
+	return fmt.Errorf("release is for environment %q, this build is for %q", r.Environment, want)
 }
 
 // VerifyRelease checks sig (base64, as served in release.json.sig) over the raw

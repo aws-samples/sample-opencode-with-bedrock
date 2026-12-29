@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -36,6 +37,10 @@ var (
 	// When empty, self-update and config patches are disabled and users
 	// reinstall manually.
 	updatePublicKeys = ""
+	// releaseEnvironment is the deployment environment (e.g. dev, prod) this
+	// build belongs to. Signed releases for another environment are refused.
+	//   -ldflags "-X main.releaseEnvironment=<env>"
+	releaseEnvironment = ""
 )
 
 func main() {
@@ -798,7 +803,7 @@ func runOpenCode(args []string) error {
 	// Silent config update — apply config patches if config_version changed
 	// This runs after auth is complete (proxy is running, JWT is valid)
 	if versionManifest != nil && versionpkg.ShouldUpdateConfig(versionManifest) {
-		applyConfigPatch(proxyURL, versionManifest.ConfigVersion)
+		applyConfigPatch(proxyURL, versionManifest.ConfigVersion, true)
 	}
 
 	// Find the real opencode binary (not a wrapper)
@@ -826,18 +831,24 @@ func runOpenCode(args []string) error {
 
 // applyConfigPatch fetches and applies config patches from the API.
 // This is silent — no user interaction, only logs on error.
-func applyConfigPatch(proxyURL string, configVersion int) bool {
+func applyConfigPatch(proxyURL string, configVersion int, quiet bool) bool {
 	// Config patches rewrite opencode.json and config.json silently, so they
 	// must match the hash in a release manifest signed by a compiled-in key.
+	skip := func(err error) bool {
+		// In the background (every oc launch) say why only once per reason,
+		// so a keyless build or an unsigned deployment doesn't nag forever.
+		if !quiet || versionpkg.RecordConfigSkip(err.Error()) {
+			fmt.Fprintf(os.Stderr, "[config] Skipping config patch: %v\n", err)
+		}
+		return false
+	}
 	keys, err := signing.ParsePublicKeys(updatePublicKeys)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[config] Skipping config patch: %v\n", err)
-		return false
+		return skip(err)
 	}
 	rel, err := updatepkg.GetSignedRelease(proxyURL, keys)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[config] Skipping config patch: %v\n", err)
-		return false
+		return skip(err)
 	}
 
 	state := versionpkg.LoadSuppression()
@@ -848,19 +859,13 @@ func applyConfigPatch(proxyURL string, configVersion int) bool {
 		}
 		return false
 	}
-	if err := rel.CheckConfigPatch(raw); err != nil {
-		fmt.Fprintf(os.Stderr, "[config] Skipping config patch: %v\n", err)
-		return false
+	if err := updatepkg.VerifyPatch(rel, raw, patch.ConfigVersion, state.LastConfigVersion, releaseEnvironment); err != nil {
+		if errors.Is(err, updatepkg.ErrPatchAlreadyApplied) {
+			return true
+		}
+		return skip(err)
 	}
-	if patch.ConfigVersion != rel.ConfigVersion {
-		fmt.Fprintf(os.Stderr, "[config] Skipping config patch: version %d does not match signed release (%d)\n", patch.ConfigVersion, rel.ConfigVersion)
-		return false
-	}
-	// version.json is unsigned; re-check the signed config_version so a
-	// replayed older release can't re-apply an older patch.
-	if rel.ConfigVersion <= state.LastConfigVersion {
-		return true // already applied
-	}
+	_ = versionpkg.RecordConfigSkip("")
 	configVersion = rel.ConfigVersion
 
 	configDir := cfg.ConfigDir
@@ -977,7 +982,7 @@ func runUpdate(checkOnly, configOnly bool) error {
 		}
 
 		fmt.Println("Applying config patches...")
-		if !applyConfigPatch(proxyURL, manifest.ConfigVersion) {
+		if !applyConfigPatch(proxyURL, manifest.ConfigVersion, false) {
 			return fmt.Errorf("config patch was not applied (see messages above)")
 		}
 		fmt.Println("Config updated successfully.")
@@ -1008,6 +1013,9 @@ func runUpdate(checkOnly, configOnly bool) error {
 	fmt.Fprintf(os.Stderr, "Verifying signed release manifest...\n")
 	rel, err := updatepkg.GetRelease(proxyURL, keys, version, versionpkg.Compare)
 	if err != nil {
+		return fmt.Errorf("update refused: %w", err)
+	}
+	if err := rel.CheckEnvironment(releaseEnvironment); err != nil {
 		return fmt.Errorf("update refused: %w", err)
 	}
 

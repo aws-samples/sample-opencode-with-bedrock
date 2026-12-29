@@ -164,7 +164,7 @@ build_binaries() {
     print_info "Building opencode-auth binaries..."
 
     local go_dir="$PROJECT_ROOT/auth/opencode-auth"
-    local ldflags="-s -w -X main.version=${VERSION} -X main.updatePublicKeys=${UPDATE_PUBLIC_KEYS}"
+    local ldflags="-s -w -X main.version=${VERSION} -X main.updatePublicKeys=${UPDATE_PUBLIC_KEYS} -X main.releaseEnvironment=${ENVIRONMENT}"
 
     local targets=(
         "darwin:amd64"
@@ -227,6 +227,12 @@ if SIGNING_KEY=$(aws secretsmanager get-secret-value \
         --query SecretString --output text 2>"$SECRET_ERR") && [[ -n "$SIGNING_KEY" ]]; then
     CURRENT_PUBLIC_KEY=$(printf '%s' "$SIGNING_KEY" | "$SIGN_TOOL" pubkey)
     UPDATE_PUBLIC_KEYS="$CURRENT_PUBLIC_KEY${EXTRA_PUBLIC_KEYS:+,$EXTRA_PUBLIC_KEYS}"
+    # Fail before building anything: a malformed key would ship binaries that
+    # can never self-update or apply config patches.
+    if ! printf '%s' "$SIGNING_KEY" | "$SIGN_TOOL" check-keys "$UPDATE_PUBLIC_KEYS" >/dev/null; then
+        print_error "Invalid public key list (check --extra-public-keys)."
+        exit 1
+    fi
     echo "  Signing with public key: $CURRENT_PUBLIC_KEY"
     [[ -n "$EXTRA_PUBLIC_KEYS" ]] && echo "  Also accepting: $EXTRA_PUBLIC_KEYS"
 elif [[ "$ALLOW_UNSIGNED" == "true" ]]; then
@@ -397,33 +403,8 @@ echo ""
 echo "  Created: $ZIP_PATH ($ZIP_SIZE)"
 echo ""
 
-# Step 2: Upload to S3
-print_info "Step 2: Uploading to S3..."
-
-# Create downloads prefix if needed
-echo "  Uploading $ZIP_NAME..."
-aws s3 cp "$ZIP_PATH" "s3://$BUCKET/downloads/$ZIP_NAME" \
-    --profile "$PROFILE" \
-    --region "$REGION" \
-    --content-type "application/zip"
-
-# Upload individual binaries (for direct download from landing page)
-echo "  Uploading individual binaries..."
-for binary in "$ASSETS_DIR"/opencode-auth-*; do
-    # Skip checksum files
-    [[ "$binary" == *.sha256 ]] && continue
-    [[ ! -f "$binary" ]] && continue
-
-    filename=$(basename "$binary")
-    echo "    $filename"
-    aws s3 cp "$binary" "s3://$BUCKET/downloads/$filename" \
-        --profile "$PROFILE" \
-        --region "$REGION" \
-        --content-type "application/octet-stream"
-done
-
-# Step 3: Generate and upload config-patch.json from opencode.json
-print_info "Step 3: Generating config-patch.json from opencode.json..."
+# Step 2: Generate config-patch.json from opencode.json (not uploaded yet)
+print_info "Step 2: Generating config-patch.json from opencode.json..."
 
 # Determine config_version: use --config-version if set, otherwise read from
 # existing config-patch.json on S3 and auto-increment
@@ -453,46 +434,90 @@ CONFIG_PATCH_JSON=$(python3 "$SCRIPT_DIR/build_config_patch.py" \
     --oidc-issuer "$OIDC_ISSUER" \
     --web-domain "$WEB_DOMAIN")
 
-# Upload the exact bytes that the release manifest hashes.
 CONFIG_PATCH_PATH="$ASSETS_DIR/config-patch.json"
 printf '%s\n' "$CONFIG_PATCH_JSON" > "$CONFIG_PATCH_PATH"
+MODEL_COUNT=$(echo "$CONFIG_PATCH_JSON" | python3 -c "import sys,json; p=json.load(sys.stdin); print(len([k for k in p['patches']['opencode.json']['set_deep'] if k.startswith('provider.') and '.models.' in k]))" 2>/dev/null || echo "?")
+echo "  config-patch.json built (config_version: $CONFIG_VERSION, models: $MODEL_COUNT)"
+echo ""
+
+# Step 3: Sign the release manifest BEFORE anything is uploaded, so a signing
+# failure never leaves new binaries or artifacts in the bucket.
+print_info "Step 3: Signing release manifest..."
+RELEASE_PATH="$ASSETS_DIR/release.json"
+rm -f "$RELEASE_PATH" "${RELEASE_PATH}.sig"
+PUBLISH_MANIFEST="false"
+if [[ -z "$SIGNING_KEY" ]]; then
+    print_warning "  Unsigned publish: no release manifest."
+elif [[ "$VERSION" == "dev" ]]; then
+    # A "dev" build has no comparable version; signing it would replace the
+    # real release manifest and make every client refuse self-update.
+    print_warning "  VERSION=dev: leaving the published release.json unchanged."
+    print_warning "  Clients keep the last signed release; this config patch won't apply until the next versioned publish."
+else
+    echo "  v${VERSION}, environment ${ENVIRONMENT}, config_version ${CONFIG_VERSION}"
+    "$SIGN_TOOL" manifest "$VERSION" "$ZIP_PATH" "$CONFIG_VERSION" "$CONFIG_PATCH_PATH" "$ENVIRONMENT" > "$RELEASE_PATH"
+    printf '%s' "$SIGNING_KEY" | "$SIGN_TOOL" sign "$RELEASE_PATH" > "${RELEASE_PATH}.sig"
+    "$SIGN_TOOL" verify "$UPDATE_PUBLIC_KEYS" "$RELEASE_PATH" "${RELEASE_PATH}.sig" >/dev/null
+    PUBLISH_MANIFEST="true"
+    print_success "  Release manifest signature verified"
+fi
+unset SIGNING_KEY
+echo ""
+
+# Step 4: Upload to S3
+print_info "Step 4: Uploading to S3..."
+
+# Create downloads prefix if needed
+echo "  Uploading $ZIP_NAME..."
+aws s3 cp "$ZIP_PATH" "s3://$BUCKET/downloads/$ZIP_NAME" \
+    --profile "$PROFILE" \
+    --region "$REGION" \
+    --content-type "application/zip"
+
+# Upload individual binaries (for direct download from landing page)
+echo "  Uploading individual binaries..."
+for binary in "$ASSETS_DIR"/opencode-auth-*; do
+    # Skip checksum files
+    [[ "$binary" == *.sha256 ]] && continue
+    [[ ! -f "$binary" ]] && continue
+
+    filename=$(basename "$binary")
+    echo "    $filename"
+    aws s3 cp "$binary" "s3://$BUCKET/downloads/$filename" \
+        --profile "$PROFILE" \
+        --region "$REGION" \
+        --content-type "application/octet-stream"
+done
+
+echo "  Uploading config-patch.json..."
 aws s3 cp "$CONFIG_PATCH_PATH" "s3://$BUCKET/downloads/config-patch.json" \
     --profile "$PROFILE" \
     --region "$REGION" \
     --content-type "application/json"
 
-# Sign the release manifest: version + SHA-256 of the zip and config patch.
 # The zip, patch and manifest are separate S3 objects, so a client checking
 # mid-publish can see a mismatched set and refuse the update. That fails
-# safe; the next check succeeds.
-RELEASE_PATH="$ASSETS_DIR/release.json"
-if [[ -n "$SIGNING_KEY" ]]; then
-    echo "  Signing release manifest (v${VERSION}, config_version ${CONFIG_VERSION})..."
-    "$SIGN_TOOL" manifest "$VERSION" "$ZIP_PATH" "$CONFIG_VERSION" "$CONFIG_PATCH_PATH" > "$RELEASE_PATH"
-    printf '%s' "$SIGNING_KEY" | "$SIGN_TOOL" sign "$RELEASE_PATH" > "${RELEASE_PATH}.sig"
-    "$SIGN_TOOL" verify "$UPDATE_PUBLIC_KEYS" "$RELEASE_PATH" "${RELEASE_PATH}.sig" >/dev/null
-    print_success "  Release manifest signature verified"
+# safe; the next check succeeds. The manifest goes last.
+if [[ "$PUBLISH_MANIFEST" == "true" ]]; then
     for f in release.json release.json.sig; do
+        echo "  Uploading $f..."
         aws s3 cp "$ASSETS_DIR/$f" "s3://$BUCKET/downloads/$f" \
             --profile "$PROFILE" \
             --region "$REGION" \
             --content-type "application/json"
     done
-else
-    # Don't leave a previous signed manifest next to unsigned artifacts.
+elif [[ -z "${CURRENT_PUBLIC_KEY:-}" ]]; then
+    # Unsigned publish: don't leave a previous signed manifest next to
+    # unsigned artifacts.
     for f in release.json release.json.sig; do
         aws s3 rm "s3://$BUCKET/downloads/$f" --profile "$PROFILE" --region "$REGION" >/dev/null 2>&1 || true
     done
-    print_warning "  Unsigned publish: removed any previous release.json / release.json.sig"
+    print_warning "  Removed any previous release.json / release.json.sig"
 fi
-unset SIGNING_KEY
-
-MODEL_COUNT=$(echo "$CONFIG_PATCH_JSON" | python3 -c "import sys,json; p=json.load(sys.stdin); print(len([k for k in p['patches']['opencode.json']['set_deep'] if k.startswith('provider.') and '.models.' in k]))" 2>/dev/null || echo "?")
-echo "  config-patch.json uploaded (config_version: $CONFIG_VERSION, models: $MODEL_COUNT)"
 echo ""
 
-# Step 4: Generate and upload version.json manifest
-print_info "Step 4: Publishing version manifest..."
+# Step 5: Generate and upload version.json manifest
+print_info "Step 5: Publishing version manifest..."
 
 if [[ "$VERSION" != "dev" ]]; then
     # Determine minimum version: use --minimum-version if set, otherwise try to read

@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -298,4 +299,47 @@ func searchString(s, substr string) bool {
 		}
 	}
 	return false
+}
+
+func TestVerifyPatch(t *testing.T) {
+	raw := []byte(`{"config_version":7,"patches":{}}`)
+	rel := &signing.Release{Version: "1.3.0", Environment: "dev", ZipSHA256: "ab", ConfigVersion: 7, ConfigPatchSHA256: sha256hex(raw)}
+
+	cases := []struct {
+		name        string
+		raw         []byte
+		patchVer    int
+		lastApplied int
+		env         string
+		wantErr     error // nil = apply; ErrPatchAlreadyApplied = skip quietly
+		wantAnyErr  bool
+	}{
+		{"matching patch", raw, 7, 6, "dev", nil, false},
+		{"build without environment", raw, 7, 6, "", nil, false},
+		{"hash mismatch", []byte(`{"config_version":7,"patches":{"x":{}}}`), 7, 6, "dev", nil, true},
+		{"config_version mismatch", raw, 8, 6, "dev", nil, true},
+		{"already applied", raw, 7, 7, "dev", ErrPatchAlreadyApplied, true},
+		{"older than applied", raw, 7, 9, "dev", ErrPatchAlreadyApplied, true},
+		{"other environment", raw, 7, 6, "prod", nil, true},
+	}
+	for _, c := range cases {
+		err := VerifyPatch(rel, c.raw, c.patchVer, c.lastApplied, c.env)
+		if !c.wantAnyErr && err != nil {
+			t.Errorf("%s: unexpected error %v", c.name, err)
+		}
+		if c.wantAnyErr && err == nil {
+			t.Errorf("%s: expected an error", c.name)
+		}
+		if c.wantErr != nil && !errors.Is(err, c.wantErr) {
+			t.Errorf("%s: got %v, want %v", c.name, err, c.wantErr)
+		}
+		if c.wantErr == nil && errors.Is(err, ErrPatchAlreadyApplied) {
+			t.Errorf("%s: should be a hard failure, not 'already applied'", c.name)
+		}
+	}
+
+	noHash := &signing.Release{Version: "1.3.0", ZipSHA256: "ab", ConfigVersion: 7}
+	if err := VerifyPatch(noHash, raw, 7, 6, ""); err == nil {
+		t.Error("expected error when the release has no config_patch_sha256")
+	}
 }

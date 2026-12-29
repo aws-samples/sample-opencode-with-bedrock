@@ -3,10 +3,12 @@
 //
 //	sign-update keygen            print a new key pair as JSON {"private_key","public_key"} (base64)
 //	sign-update pubkey            read a private key (base64) on stdin, print its public key
-//	sign-update manifest <version> <zip> <config_version> [<config-patch.json>]
+//	sign-update manifest <version> <zip> <config_version> [<config-patch.json> [<environment>]]
 //	                              print release.json binding the version to the file hashes
 //	sign-update sign <file>       read a private key (base64) on stdin, print a base64 signature of <file>
 //	sign-update verify <pubkeys> <file> <sigfile>   pubkeys may be comma-separated
+//	sign-update check-keys <pubkeys>                read a private key on stdin; fail unless
+//	                              every key parses and the signing key is in the list
 //
 // The private key is read from stdin so it never appears in argv or the
 // process list. publish-distribution.sh pipes it in from Secrets Manager.
@@ -43,7 +45,7 @@ func main() {
 
 func run(args []string, stdin io.Reader, stdout io.Writer) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: sign-update keygen | pubkey | manifest <version> <zip> <config_version> [<patch>] | sign <file> | verify <pubkeys> <file> <sigfile>")
+		return fmt.Errorf("usage: sign-update keygen | pubkey | check-keys <pubkeys> | manifest <version> <zip> <config_version> [<patch>] | sign <file> | verify <pubkeys> <file> <sigfile>")
 	}
 	switch args[0] {
 	case "keygen":
@@ -63,8 +65,8 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 		_, err = fmt.Fprintln(stdout, base64.StdEncoding.EncodeToString(priv.Public().(ed25519.PublicKey)))
 		return err
 	case "manifest":
-		if len(args) != 4 && len(args) != 5 {
-			return fmt.Errorf("usage: sign-update manifest <version> <zip> <config_version> [<config-patch.json>]")
+		if len(args) < 4 || len(args) > 6 {
+			return fmt.Errorf("usage: sign-update manifest <version> <zip> <config_version> [<config-patch.json> [<environment>]]")
 		}
 		zipData, err := os.ReadFile(args[2])
 		if err != nil {
@@ -75,12 +77,15 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 			return fmt.Errorf("config_version must be an integer: %w", err)
 		}
 		rel := signing.Release{Version: args[1], ZipSHA256: sha256hex(zipData), ConfigVersion: cv}
-		if len(args) == 5 {
+		if len(args) >= 5 {
 			patch, err := os.ReadFile(args[4])
 			if err != nil {
 				return err
 			}
 			rel.ConfigPatchSHA256 = sha256hex(patch)
+		}
+		if len(args) == 6 {
+			rel.Environment = args[5]
 		}
 		return json.NewEncoder(stdout).Encode(rel)
 	case "sign":
@@ -96,6 +101,24 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 			return err
 		}
 		_, err = fmt.Fprintln(stdout, base64.StdEncoding.EncodeToString(ed25519.Sign(priv, data)))
+		return err
+	case "check-keys":
+		if len(args) != 2 {
+			return fmt.Errorf("usage: sign-update check-keys <pubkeys>")
+		}
+		keys, err := signing.ParsePublicKeys(args[1])
+		if err != nil {
+			return err
+		}
+		priv, err := readPrivateKey(stdin)
+		if err != nil {
+			return err
+		}
+		probe := []byte("sign-update check-keys")
+		if err := signing.VerifyAny(keys, probe, ed25519.Sign(priv, probe)); err != nil {
+			return fmt.Errorf("the signing key's public key is not in the list")
+		}
+		_, err = fmt.Fprintf(stdout, "OK (%d keys)\n", len(keys))
 		return err
 	case "verify":
 		if len(args) != 4 {

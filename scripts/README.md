@@ -207,13 +207,14 @@ Builds the `opencode-auth` binaries, packages `opencode-installer.zip`, signs it
 `publish-distribution.sh` signs a small release manifest, `release.json`:
 
 ```json
-{"version": "1.3.0", "zip_sha256": "...", "config_version": 24, "config_patch_sha256": "..."}
+{"version": "1.3.0", "environment": "dev", "zip_sha256": "...", "config_version": 24, "config_patch_sha256": "..."}
 ```
 
 `opencode-auth` fetches it with its detached signature from `/v1/update/release` and verifies it against the public keys compiled into the binary.
 - **Self-update** installs only a release newer than the running binary (so no downgrade or replay), and only a zip whose SHA-256 matches. The zip is verified and extracted from the same in-memory bytes.
 - **Config patches** are applied only when their bytes and `config_version` match the manifest. Patches are applied silently and can rewrite `opencode.json` and `config.json`, so this matters as much as the installer.
-- A missing, malformed or non-matching signature, a hash mismatch, or a build with no public keys refuses the update and skips the patch.
+- **Environment binding.** Binaries are built with `-X main.releaseEnvironment=<env>` and refuse a release signed for another environment, so a dev release can't be replayed in prod even if both share a signing key.
+- A missing, malformed or non-matching signature, a hash mismatch, a different environment, or a build with no public keys refuses the update and skips the patch. In the background (`oc` launch) the reason is printed once; `opencode-auth update --config-only` always prints it and exits non-zero.
 
 The private key lives in Secrets Manager (`opencode/<env>/update-signing-key` by default; override with `--signing-secret-id`). Create it once per environment:
 
@@ -225,7 +226,9 @@ go -C auth/opencode-auth run ./cmd/sign-update keygen | \
     --secret-string file:///dev/stdin
 ```
 
-The script builds `cmd/sign-update` once, derives the public key from the secret, compiles it into the binaries (`-ldflags -X main.updatePublicKeys=...`), writes and signs `release.json`, checks the signature, and uploads `config-patch.json`, `release.json` and `release.json.sig`. The private key reaches the signer on stdin, never as an argument. If the secret can't be read, the AWS error is shown.
+The script builds `cmd/sign-update` once and derives the public key from the secret. It checks the full key list (including `--extra-public-keys`) before building anything, then compiles the keys and environment into the binaries. It builds `config-patch.json`, writes, signs and verifies `release.json`, and only then uploads: zip, binaries, config patch, and the manifest last. A signing failure therefore never leaves new artifacts in the bucket. The private key reaches the signer on stdin, never as an argument. If the secret can't be read, the AWS error is shown.
+
+**`VERSION=dev` publishes** (the default, e.g. from `deploy.sh distribution`) don't touch `release.json`. Signing a non-comparable version would replace the real manifest and make every client refuse self-update. The new zip and config patch then don't match the last signed manifest, so clients refuse the update and skip the patch until the next versioned publish (`--version X.Y.Z`).
 
 End users need no AWS access: the public keys are in the binary and the router serves the manifest and presigned downloads.
 

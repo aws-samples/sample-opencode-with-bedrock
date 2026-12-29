@@ -446,7 +446,7 @@ print_info "Step 3: Signing release manifest..."
 RELEASE_PATH="$ASSETS_DIR/release.json"
 rm -f "$RELEASE_PATH" "${RELEASE_PATH}.sig"
 PUBLISH_MANIFEST="false"
-SKIP_CONFIG_PATCH_UPLOAD="false"
+KEEP_SIGNED_RELEASE="false"
 if [[ -z "$SIGNING_KEY" ]]; then
     print_warning "  Unsigned publish: no release manifest."
 elif [[ "$VERSION" == "dev" ]]; then
@@ -454,8 +454,8 @@ elif [[ "$VERSION" == "dev" ]]; then
     # real release manifest and make every client refuse self-update. Also
     # keep the published config patch: overwriting it would no longer match
     # the signed manifest, and clients would apply no patch at all.
-    SKIP_CONFIG_PATCH_UPLOAD="true"
-    print_warning "  VERSION=dev: leaving the published release.json and config-patch.json unchanged."
+    KEEP_SIGNED_RELEASE="true"
+    print_warning "  VERSION=dev: leaving the published release.json, config-patch.json and installer zip unchanged."
     print_warning "  Config and model changes reach clients only with a versioned publish (--version X.Y.Z)."
 else
     echo "  v${VERSION}, environment ${ENVIRONMENT}, config_version ${CONFIG_VERSION}"
@@ -471,12 +471,17 @@ echo ""
 # Step 4: Upload to S3
 print_info "Step 4: Uploading to S3..."
 
-# Create downloads prefix if needed
-echo "  Uploading $ZIP_NAME..."
-aws s3 cp "$ZIP_PATH" "s3://$BUCKET/downloads/$ZIP_NAME" \
-    --profile "$PROFILE" \
-    --region "$REGION" \
-    --content-type "application/zip"
+# A signed dev publish keeps the published zip, so it still matches the
+# zip_sha256 in the signed release.json and self-update keeps working.
+if [[ "$KEEP_SIGNED_RELEASE" == "true" ]]; then
+    echo "  Skipping $ZIP_NAME (dev publish keeps the signed release installable)"
+else
+    echo "  Uploading $ZIP_NAME..."
+    aws s3 cp "$ZIP_PATH" "s3://$BUCKET/downloads/$ZIP_NAME" \
+        --profile "$PROFILE" \
+        --region "$REGION" \
+        --content-type "application/zip"
+fi
 
 # Upload individual binaries (for direct download from landing page)
 echo "  Uploading individual binaries..."
@@ -493,7 +498,7 @@ for binary in "$ASSETS_DIR"/opencode-auth-*; do
         --content-type "application/octet-stream"
 done
 
-if [[ "$SKIP_CONFIG_PATCH_UPLOAD" == "true" ]]; then
+if [[ "$KEEP_SIGNED_RELEASE" == "true" ]]; then
     echo "  Skipping config-patch.json (dev publish keeps the signed one)"
 else
     echo "  Uploading config-patch.json..."
@@ -582,7 +587,7 @@ print(json.dumps(manifest, indent=2))
     if [[ -n "$MESSAGE" ]]; then
         echo "    message:        $MESSAGE"
     fi
-elif [[ "$SKIP_CONFIG_PATCH_UPLOAD" == "true" ]]; then
+elif [[ "$KEEP_SIGNED_RELEASE" == "true" ]]; then
     # Signed dev publish: the config patch wasn't uploaded, so don't advertise
     # a new config_version either.
     echo "  version.json unchanged (dev publish)"

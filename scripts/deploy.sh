@@ -470,7 +470,12 @@ ensure_update_signing_secret() {
         return 1
     fi
 
-    (cd "$PROJECT_DIR/auth/opencode-auth" && go run ./cmd/sign-update keygen) | \
+    local key_json
+    key_json=$(cd "$PROJECT_DIR/auth/opencode-auth" && go run ./cmd/sign-update keygen) || {
+        log_error "Could not generate a signing key (is Go installed?)"
+        return 1
+    }
+    printf '%s' "$key_json" | \
         aws secretsmanager create-secret \
             --name "$secret_id" \
             --description "opencode-auth update signing key" \

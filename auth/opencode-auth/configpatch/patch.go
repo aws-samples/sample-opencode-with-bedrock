@@ -54,6 +54,41 @@ func FetchConfigPatch(proxyURL string, sinceVersion int) (*PatchResponse, error)
 	return &patch, nil
 }
 
+// maxPatchBytes bounds the config patch download.
+const maxPatchBytes = 1 << 20
+
+// FetchConfigPatchRaw fetches the config patch and returns its exact bytes
+// (for hash verification against the signed release manifest) and the parsed
+// patch. It returns (nil, nil, nil) when no patch is published.
+func FetchConfigPatchRaw(proxyURL string, sinceVersion int) ([]byte, *PatchResponse, error) {
+	client := &http.Client{Timeout: 10 * time.Second}
+	url := fmt.Sprintf("%s/v1/update/config?since_version=%d", proxyURL, sinceVersion)
+
+	resp, err := client.Get(url)
+	if err != nil {
+		return nil, nil, fmt.Errorf("fetching config patch: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, nil, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, nil, fmt.Errorf("config patch returned status %d: %s", resp.StatusCode, string(body))
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxPatchBytes))
+	if err != nil {
+		return nil, nil, fmt.Errorf("reading config patch: %w", err)
+	}
+	var patch PatchResponse
+	if err := json.Unmarshal(raw, &patch); err != nil {
+		return nil, nil, fmt.Errorf("parsing config patch: %w", err)
+	}
+	return raw, &patch, nil
+}
+
 // Apply applies a PatchSpec to a JSON file.
 // It reads the file, applies operations, and writes back.
 // Keys not mentioned in the patch are never modified.

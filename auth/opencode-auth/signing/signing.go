@@ -1,10 +1,10 @@
-// Package signing verifies Ed25519 signatures on self-update packages.
+// Package signing verifies Ed25519 signatures on release manifests.
 //
-// The release pipeline signs the raw bytes of opencode-installer.zip with an
-// Ed25519 private key and publishes the 64-byte signature, base64-encoded, as
-// opencode-installer.zip.sig. The matching public key is compiled into the
-// binary, so a tampered package or a package served from a hijacked download
-// host is rejected before it is extracted or executed.
+// The release pipeline signs release.json (version plus SHA-256 hashes of the
+// installer zip and config patch) with an Ed25519 private key and publishes the
+// 64-byte signature, base64-encoded, as release.json.sig. The matching public
+// keys are compiled into the binary, so a tampered or replayed release, or one
+// served from a hijacked download host, is rejected before anything is applied.
 package signing
 
 import (
@@ -12,8 +12,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"io"
-	"os"
 	"strings"
 )
 
@@ -54,23 +52,35 @@ func ParseSignature(encoded []byte) ([]byte, error) {
 	return raw, nil
 }
 
-// VerifyFile checks that sig is a valid signature by pub over the full
-// contents of the file at path.
-func VerifyFile(pub ed25519.PublicKey, path string, sig []byte) error {
-	f, err := os.Open(path)
-	if err != nil {
-		return fmt.Errorf("opening update package: %w", err)
+// ParsePublicKeys decodes a comma-separated list of base64 Ed25519 public
+// keys. Shipping the next key alongside the current one lets the signing key
+// be rotated without forcing every user to reinstall.
+func ParsePublicKeys(encoded string) ([]ed25519.PublicKey, error) {
+	var keys []ed25519.PublicKey
+	for _, part := range strings.Split(encoded, ",") {
+		if strings.TrimSpace(part) == "" {
+			continue
+		}
+		k, err := ParsePublicKey(part)
+		if err != nil {
+			return nil, err
+		}
+		keys = append(keys, k)
 	}
-	defer f.Close()
+	if len(keys) == 0 {
+		return nil, ErrNoPublicKey
+	}
+	return keys, nil
+}
 
-	data, err := io.ReadAll(f)
-	if err != nil {
-		return fmt.Errorf("reading update package: %w", err)
+// VerifyAny reports whether sig is a valid signature over data by any of keys.
+func VerifyAny(keys []ed25519.PublicKey, data, sig []byte) error {
+	for _, k := range keys {
+		if ed25519.Verify(k, data, sig) {
+			return nil
+		}
 	}
-	if !ed25519.Verify(pub, data, sig) {
-		return errors.New("update package signature is invalid")
-	}
-	return nil
+	return errors.New("signature is invalid")
 }
 
 func decodeBase64(s string) ([]byte, error) {

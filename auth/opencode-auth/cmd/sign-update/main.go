@@ -3,8 +3,10 @@
 //
 //	sign-update keygen            print a new key pair as JSON {"private_key","public_key"} (base64)
 //	sign-update pubkey            read a private key (base64) on stdin, print its public key
+//	sign-update manifest <version> <zip> <config_version> [<config-patch.json>]
+//	                              print release.json binding the version to the file hashes
 //	sign-update sign <file>       read a private key (base64) on stdin, print a base64 signature of <file>
-//	sign-update verify <pub> <file> <sigfile>
+//	sign-update verify <pubkeys> <file> <sigfile>   pubkeys may be comma-separated
 //
 // The private key is read from stdin so it never appears in argv or the
 // process list. publish-distribution.sh pipes it in from Secrets Manager.
@@ -14,15 +16,23 @@ import (
 	"bufio"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/aws-samples/sample-opencode-with-bedrock/auth/opencode-auth/signing"
 )
+
+func sha256hex(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
 
 func main() {
 	if err := run(os.Args[1:], os.Stdin, os.Stdout); err != nil {
@@ -33,7 +43,7 @@ func main() {
 
 func run(args []string, stdin io.Reader, stdout io.Writer) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: sign-update keygen | pubkey | sign <file> | verify <pubkey> <file> <sigfile>")
+		return fmt.Errorf("usage: sign-update keygen | pubkey | manifest <version> <zip> <config_version> [<patch>] | sign <file> | verify <pubkeys> <file> <sigfile>")
 	}
 	switch args[0] {
 	case "keygen":
@@ -52,6 +62,27 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 		}
 		_, err = fmt.Fprintln(stdout, base64.StdEncoding.EncodeToString(priv.Public().(ed25519.PublicKey)))
 		return err
+	case "manifest":
+		if len(args) != 4 && len(args) != 5 {
+			return fmt.Errorf("usage: sign-update manifest <version> <zip> <config_version> [<config-patch.json>]")
+		}
+		zipData, err := os.ReadFile(args[2])
+		if err != nil {
+			return err
+		}
+		cv, err := strconv.Atoi(args[3])
+		if err != nil {
+			return fmt.Errorf("config_version must be an integer: %w", err)
+		}
+		rel := signing.Release{Version: args[1], ZipSHA256: sha256hex(zipData), ConfigVersion: cv}
+		if len(args) == 5 {
+			patch, err := os.ReadFile(args[4])
+			if err != nil {
+				return err
+			}
+			rel.ConfigPatchSHA256 = sha256hex(patch)
+		}
+		return json.NewEncoder(stdout).Encode(rel)
 	case "sign":
 		if len(args) != 2 {
 			return fmt.Errorf("usage: sign-update sign <file>")
@@ -70,7 +101,11 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 		if len(args) != 4 {
 			return fmt.Errorf("usage: sign-update verify <pubkey> <file> <sigfile>")
 		}
-		pub, err := signing.ParsePublicKey(args[1])
+		keys, err := signing.ParsePublicKeys(args[1])
+		if err != nil {
+			return err
+		}
+		data, err := os.ReadFile(args[2])
 		if err != nil {
 			return err
 		}
@@ -82,7 +117,7 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 		if err != nil {
 			return err
 		}
-		if err := signing.VerifyFile(pub, args[2], sig); err != nil {
+		if err := signing.VerifyAny(keys, data, sig); err != nil {
 			return err
 		}
 		_, err = fmt.Fprintln(stdout, "OK")

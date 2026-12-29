@@ -17,6 +17,9 @@ CRITICAL="false"
 MESSAGE=""
 # Secrets Manager secret holding the Ed25519 update-signing key (see usage)
 SIGNING_SECRET_ID="${SIGNING_SECRET_ID:-}"
+# Extra public keys to accept (comma-separated base64), e.g. the next key
+# before a rotation. The current key, derived from the secret, is always included.
+EXTRA_PUBLIC_KEYS="${EXTRA_PUBLIC_KEYS:-}"
 ALLOW_UNSIGNED="false"
 
 # Colors for output
@@ -48,13 +51,17 @@ Options:
     --message MESSAGE              Release message shown to users
     --signing-secret-id ID         Secrets Manager secret with the update-signing key
                                    (default: opencode/<environment>/update-signing-key)
+    --extra-public-keys KEYS       Comma-separated base64 public keys to also compile in
+                                   (ship the next key ahead of a rotation)
     --allow-unsigned               Publish without a signing key. Binaries built this way
                                    refuse to self-update; users reinstall manually.
     --help                         Show this help message
 
 Update signing:
-    opencode-auth verifies an Ed25519 signature on the installer zip before it
-    runs install.sh. Create the signing key once per environment:
+    The script signs release.json, which binds the version to the SHA-256 of
+    the installer zip and config patch. opencode-auth verifies it before it
+    installs an update or applies a config patch. Create the key once per
+    environment:
 
         go -C auth/opencode-auth run ./cmd/sign-update keygen | \\
           aws secretsmanager create-secret --name opencode/<environment>/update-signing-key \\
@@ -106,6 +113,10 @@ while [[ $# -gt 0 ]]; do
             SIGNING_SECRET_ID="$2"
             shift 2
             ;;
+        --extra-public-keys)
+            EXTRA_PUBLIC_KEYS="$2"
+            shift 2
+            ;;
         --allow-unsigned)
             ALLOW_UNSIGNED="true"
             shift
@@ -153,7 +164,7 @@ build_binaries() {
     print_info "Building opencode-auth binaries..."
 
     local go_dir="$PROJECT_ROOT/auth/opencode-auth"
-    local ldflags="-s -w -X main.version=${VERSION} -X main.updatePublicKey=${UPDATE_PUBLIC_KEY}"
+    local ldflags="-s -w -X main.version=${VERSION} -X main.updatePublicKeys=${UPDATE_PUBLIC_KEYS}"
 
     local targets=(
         "darwin:amd64"
@@ -197,27 +208,39 @@ echo "  Region:  $REGION"
 echo "  Version: $VERSION"
 echo ""
 
+# Build the signing tool once.
+SIGN_TOOL="$(mktemp -d)/sign-update"
+trap 'rm -rf "$(dirname "$SIGN_TOOL")"' EXIT
+(cd "$PROJECT_ROOT/auth/opencode-auth" && go build -o "$SIGN_TOOL" ./cmd/sign-update)
+
 # Load the update-signing key. The public key is derived from it so the
 # binaries and the signature can never disagree.
 SIGNING_SECRET_ID="${SIGNING_SECRET_ID:-opencode/${ENVIRONMENT}/update-signing-key}"
 SIGNING_KEY=""
-UPDATE_PUBLIC_KEY=""
+UPDATE_PUBLIC_KEYS=""
 print_info "Loading update-signing key from Secrets Manager ($SIGNING_SECRET_ID)..."
+SECRET_ERR=$(mktemp)
 if SIGNING_KEY=$(aws secretsmanager get-secret-value \
         --secret-id "$SIGNING_SECRET_ID" \
         --profile "$PROFILE" \
         --region "$REGION" \
-        --query SecretString --output text 2>/dev/null) && [[ -n "$SIGNING_KEY" ]]; then
-    UPDATE_PUBLIC_KEY=$(printf '%s' "$SIGNING_KEY" | go -C "$PROJECT_ROOT/auth/opencode-auth" run ./cmd/sign-update pubkey)
-    echo "  Update public key: $UPDATE_PUBLIC_KEY"
+        --query SecretString --output text 2>"$SECRET_ERR") && [[ -n "$SIGNING_KEY" ]]; then
+    CURRENT_PUBLIC_KEY=$(printf '%s' "$SIGNING_KEY" | "$SIGN_TOOL" pubkey)
+    UPDATE_PUBLIC_KEYS="$CURRENT_PUBLIC_KEY${EXTRA_PUBLIC_KEYS:+,$EXTRA_PUBLIC_KEYS}"
+    echo "  Signing with public key: $CURRENT_PUBLIC_KEY"
+    [[ -n "$EXTRA_PUBLIC_KEYS" ]] && echo "  Also accepting: $EXTRA_PUBLIC_KEYS"
 elif [[ "$ALLOW_UNSIGNED" == "true" ]]; then
     SIGNING_KEY=""
-    print_warning "  No signing key; publishing UNSIGNED. These binaries will refuse to self-update."
+    print_warning "  No signing key ($(tr -d '\n' < "$SECRET_ERR" | cut -c1-200))."
+    print_warning "  Publishing UNSIGNED. These binaries refuse self-update and config patches."
 else
-    print_error "Could not read signing secret $SIGNING_SECRET_ID."
+    print_error "Could not read signing secret $SIGNING_SECRET_ID:"
+    sed 's/^/    /' "$SECRET_ERR" >&2
     echo "Create it once (see --help, 'Update signing'), or pass --allow-unsigned."
+    rm -f "$SECRET_ERR"
     exit 1
 fi
+rm -f "$SECRET_ERR"
 echo ""
 
 # Step 0: Build binaries from source
@@ -374,30 +397,8 @@ echo ""
 echo "  Created: $ZIP_PATH ($ZIP_SIZE)"
 echo ""
 
-# Sign the installer zip (detached Ed25519 signature, base64)
-SIG_PATH="${ZIP_PATH}.sig"
-rm -f "$SIG_PATH"
-if [[ -n "$SIGNING_KEY" ]]; then
-    echo "  Signing $ZIP_NAME..."
-    printf '%s' "$SIGNING_KEY" | go -C "$PROJECT_ROOT/auth/opencode-auth" run ./cmd/sign-update sign "$ZIP_PATH" > "$SIG_PATH"
-    go -C "$PROJECT_ROOT/auth/opencode-auth" run ./cmd/sign-update verify "$UPDATE_PUBLIC_KEY" "$ZIP_PATH" "$SIG_PATH" >/dev/null
-    print_success "  Signature verified"
-fi
-unset SIGNING_KEY
-
 # Step 2: Upload to S3
 print_info "Step 2: Uploading to S3..."
-
-# The zip and its signature are two S3 objects, so a client downloading
-# mid-publish can see a mismatched pair and reject the update. That fails safe;
-# the next update check succeeds.
-if [[ -f "$SIG_PATH" ]]; then
-    echo "  Uploading ${ZIP_NAME}.sig..."
-    aws s3 cp "$SIG_PATH" "s3://$BUCKET/downloads/${ZIP_NAME}.sig" \
-        --profile "$PROFILE" \
-        --region "$REGION" \
-        --content-type "text/plain"
-fi
 
 # Create downloads prefix if needed
 echo "  Uploading $ZIP_NAME..."
@@ -452,10 +453,39 @@ CONFIG_PATCH_JSON=$(python3 "$SCRIPT_DIR/build_config_patch.py" \
     --oidc-issuer "$OIDC_ISSUER" \
     --web-domain "$WEB_DOMAIN")
 
-echo "$CONFIG_PATCH_JSON" | aws s3 cp - "s3://$BUCKET/downloads/config-patch.json" \
+# Upload the exact bytes that the release manifest hashes.
+CONFIG_PATCH_PATH="$ASSETS_DIR/config-patch.json"
+printf '%s\n' "$CONFIG_PATCH_JSON" > "$CONFIG_PATCH_PATH"
+aws s3 cp "$CONFIG_PATCH_PATH" "s3://$BUCKET/downloads/config-patch.json" \
     --profile "$PROFILE" \
     --region "$REGION" \
     --content-type "application/json"
+
+# Sign the release manifest: version + SHA-256 of the zip and config patch.
+# The zip, patch and manifest are separate S3 objects, so a client checking
+# mid-publish can see a mismatched set and refuse the update. That fails
+# safe; the next check succeeds.
+RELEASE_PATH="$ASSETS_DIR/release.json"
+if [[ -n "$SIGNING_KEY" ]]; then
+    echo "  Signing release manifest (v${VERSION}, config_version ${CONFIG_VERSION})..."
+    "$SIGN_TOOL" manifest "$VERSION" "$ZIP_PATH" "$CONFIG_VERSION" "$CONFIG_PATCH_PATH" > "$RELEASE_PATH"
+    printf '%s' "$SIGNING_KEY" | "$SIGN_TOOL" sign "$RELEASE_PATH" > "${RELEASE_PATH}.sig"
+    "$SIGN_TOOL" verify "$UPDATE_PUBLIC_KEYS" "$RELEASE_PATH" "${RELEASE_PATH}.sig" >/dev/null
+    print_success "  Release manifest signature verified"
+    for f in release.json release.json.sig; do
+        aws s3 cp "$ASSETS_DIR/$f" "s3://$BUCKET/downloads/$f" \
+            --profile "$PROFILE" \
+            --region "$REGION" \
+            --content-type "application/json"
+    done
+else
+    # Don't leave a previous signed manifest next to unsigned artifacts.
+    for f in release.json release.json.sig; do
+        aws s3 rm "s3://$BUCKET/downloads/$f" --profile "$PROFILE" --region "$REGION" >/dev/null 2>&1 || true
+    done
+    print_warning "  Unsigned publish: removed any previous release.json / release.json.sig"
+fi
+unset SIGNING_KEY
 
 MODEL_COUNT=$(echo "$CONFIG_PATCH_JSON" | python3 -c "import sys,json; p=json.load(sys.stdin); print(len([k for k in p['patches']['opencode.json']['set_deep'] if k.startswith('provider.') and '.models.' in k]))" 2>/dev/null || echo "?")
 echo "  config-patch.json uploaded (config_version: $CONFIG_VERSION, models: $MODEL_COUNT)"

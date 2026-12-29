@@ -21,6 +21,9 @@ cdk.context.json
 # opencode.json (model config) and opencode-config.json (auth template) are tracked
 services/distribution/assets/opencode-auth-*
 services/distribution/assets/opencode-installer.zip
+services/distribution/assets/config-patch.json
+services/distribution/assets/release.json
+services/distribution/assets/release.json.sig
 
 # Compiled binaries
 auth/opencode-auth/opencode-auth

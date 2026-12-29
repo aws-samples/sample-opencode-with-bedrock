@@ -778,6 +778,46 @@ class TestUpdateConfig:
         assert resp.status == 500
 
 
+class TestUpdateRelease:
+    """Verify update_release handler."""
+
+    def test_no_bucket_returns_500(self):
+        import main
+
+        with patch("main.DISTRIBUTION_BUCKET", ""):
+            resp = _run(main.update_release(_make_mock_request()))
+        assert resp.status == 500
+
+    def test_returns_manifest_and_signature_verbatim(self):
+        import main
+
+        objects = {
+            "downloads/release.json": b'{"version":"1.3.0","zip_sha256":"ab"}\n',
+            "downloads/release.json.sig": b"c2ln\n",
+        }
+        mock_s3 = MagicMock()
+        mock_s3.get_object.side_effect = lambda Bucket, Key: {"Body": MagicMock(read=lambda: objects[Key])}
+        mock_boto3 = MagicMock()
+        mock_boto3.client.return_value = mock_s3
+        with patch("main.DISTRIBUTION_BUCKET", "my-bucket"), patch("main.boto3", mock_boto3):
+            resp = _run(main.update_release(_make_mock_request()))
+        assert resp.status == 200
+        body = _json_body(resp)
+        assert body["manifest"] == '{"version":"1.3.0","zip_sha256":"ab"}\n'
+        assert body["signature"] == "c2ln"
+
+    def test_missing_release_returns_404(self):
+        import main
+
+        mock_s3 = MagicMock()
+        mock_s3.get_object.side_effect = Exception("An error occurred (NoSuchKey)")
+        mock_boto3 = MagicMock()
+        mock_boto3.client.return_value = mock_s3
+        with patch("main.DISTRIBUTION_BUCKET", "my-bucket"), patch("main.boto3", mock_boto3):
+            resp = _run(main.update_release(_make_mock_request()))
+        assert resp.status == 404
+
+
 class TestUpdateDownloadUrl:
     """Verify update_download_url handler."""
 
@@ -807,7 +847,6 @@ class TestUpdateDownloadUrl:
         assert resp.status == 200
         body = _json_body(resp)
         assert body["download_url"] == "https://s3.example.com/downloads/opencode-installer.zip"
-        assert body["signature_url"] == "https://s3.example.com/downloads/opencode-installer.zip.sig"
         assert body["expires_in"] == 3600
 
     def test_s3_error_returns_500(self):

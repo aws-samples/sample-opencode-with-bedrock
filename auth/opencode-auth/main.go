@@ -29,11 +29,13 @@ var (
 	cfg           *config.Config
 	version       = "dev"
 	noUpdateCheck bool
-	// updatePublicKey is the base64 Ed25519 public key that self-updates must
-	// be signed with. Set at build time:
-	//   -ldflags "-X main.updatePublicKey=<base64>"
-	// When empty, self-update is disabled and users reinstall manually.
-	updatePublicKey = ""
+	// updatePublicKeys is a comma-separated list of base64 Ed25519 public keys
+	// that release manifests must be signed with (any one matching is enough,
+	// so the next key can ship before a rotation). Set at build time:
+	//   -ldflags "-X main.updatePublicKeys=<base64>[,<base64>]"
+	// When empty, self-update and config patches are disabled and users
+	// reinstall manually.
+	updatePublicKeys = ""
 )
 
 func main() {
@@ -824,15 +826,42 @@ func runOpenCode(args []string) error {
 
 // applyConfigPatch fetches and applies config patches from the API.
 // This is silent — no user interaction, only logs on error.
-func applyConfigPatch(proxyURL string, configVersion int) {
+func applyConfigPatch(proxyURL string, configVersion int) bool {
+	// Config patches rewrite opencode.json and config.json silently, so they
+	// must match the hash in a release manifest signed by a compiled-in key.
+	keys, err := signing.ParsePublicKeys(updatePublicKeys)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[config] Skipping config patch: %v\n", err)
+		return false
+	}
+	rel, err := updatepkg.GetSignedRelease(proxyURL, keys)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[config] Skipping config patch: %v\n", err)
+		return false
+	}
+
 	state := versionpkg.LoadSuppression()
-	patch, err := configpatch.FetchConfigPatch(proxyURL, state.LastConfigVersion)
+	raw, patch, err := configpatch.FetchConfigPatchRaw(proxyURL, state.LastConfigVersion)
 	if err != nil || patch == nil {
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "[config] Warning: failed to fetch config patch: %v\n", err)
 		}
-		return
+		return false
 	}
+	if err := rel.CheckConfigPatch(raw); err != nil {
+		fmt.Fprintf(os.Stderr, "[config] Skipping config patch: %v\n", err)
+		return false
+	}
+	if patch.ConfigVersion != rel.ConfigVersion {
+		fmt.Fprintf(os.Stderr, "[config] Skipping config patch: version %d does not match signed release (%d)\n", patch.ConfigVersion, rel.ConfigVersion)
+		return false
+	}
+	// version.json is unsigned; re-check the signed config_version so a
+	// replayed older release can't re-apply an older patch.
+	if rel.ConfigVersion <= state.LastConfigVersion {
+		return true // already applied
+	}
+	configVersion = rel.ConfigVersion
 
 	configDir := cfg.ConfigDir
 	fileMap := map[string]string{
@@ -862,6 +891,7 @@ func applyConfigPatch(proxyURL string, configVersion int) {
 
 	// Record the config version we applied
 	_ = versionpkg.RecordConfigVersion(configVersion)
+	return true
 }
 
 func updateCmd() *cobra.Command {
@@ -947,7 +977,9 @@ func runUpdate(checkOnly, configOnly bool) error {
 		}
 
 		fmt.Println("Applying config patches...")
-		applyConfigPatch(proxyURL, manifest.ConfigVersion)
+		if !applyConfigPatch(proxyURL, manifest.ConfigVersion) {
+			return fmt.Errorf("config patch was not applied (see messages above)")
+		}
 		fmt.Println("Config updated successfully.")
 		return nil
 	}
@@ -958,7 +990,7 @@ func runUpdate(checkOnly, configOnly bool) error {
 		return nil
 	}
 
-	pub, err := signing.ParsePublicKey(updatePublicKey)
+	keys, err := signing.ParsePublicKeys(updatePublicKeys)
 	if err != nil {
 		return fmt.Errorf("%w\nDownload the installer from %s and run install.sh to update", err, manualDownloadHint(info))
 	}
@@ -971,6 +1003,14 @@ func runUpdate(checkOnly, configOnly bool) error {
 		return fmt.Errorf("proxy not running: %w\nStart with 'oc' or 'opencode-auth proxy start'", err)
 	}
 
+	// Verify the signed release manifest first: it must be newer than this
+	// binary, and it pins the installer zip's hash.
+	fmt.Fprintf(os.Stderr, "Verifying signed release manifest...\n")
+	rel, err := updatepkg.GetRelease(proxyURL, keys, version, versionpkg.Compare)
+	if err != nil {
+		return fmt.Errorf("update refused: %w", err)
+	}
+
 	// Get presigned download URL
 	fmt.Fprintf(os.Stderr, "Fetching download URL...\n")
 	dlResp, err := updatepkg.GetDownloadURL(proxyURL)
@@ -978,25 +1018,19 @@ func runUpdate(checkOnly, configOnly bool) error {
 		return fmt.Errorf("failed to get download URL: %w", err)
 	}
 
-	// Download the installer zip and its detached signature
-	fmt.Fprintf(os.Stderr, "Downloading installer...\n")
+	fmt.Fprintf(os.Stderr, "Downloading installer v%s...\n", rel.Version)
 	zipPath, err := updatepkg.DownloadZip(dlResp.DownloadURL)
 	if err != nil {
 		return fmt.Errorf("download failed: %w", err)
 	}
 	defer os.Remove(zipPath)
 
-	sig, err := updatepkg.DownloadSignature(dlResp.SignatureURL)
-	if err != nil {
-		return fmt.Errorf("signature download failed: %w", err)
-	}
-
 	// Extract and run install.sh
 	// Note: install.sh stops the proxy during binary replacement, which will
 	// briefly disconnect any active oc session. We restart the proxy afterward
 	// so the session can reconnect automatically.
-	fmt.Fprintf(os.Stderr, "Verifying signature and installing update...\n")
-	if err := updatepkg.VerifyAndInstall(pub, zipPath, sig); err != nil {
+	fmt.Fprintf(os.Stderr, "Checking package hash and installing update...\n")
+	if err := updatepkg.VerifyAndInstall(rel, zipPath); err != nil {
 		return fmt.Errorf("installation failed: %w", err)
 	}
 

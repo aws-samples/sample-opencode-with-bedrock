@@ -664,20 +664,37 @@ Two unauthenticated endpoints that allow clients (including those with expired t
 
 **Source**: `main.py:1576-1615`
 
-Returns presigned S3 URLs for the installer package and its detached signature.
+Returns a presigned S3 URL for the installer package.
 
 **Response** (200):
 ```json
 {
   "download_url": "https://s3.amazonaws.com/bucket/downloads/opencode-installer.zip?...",
-  "signature_url": "https://s3.amazonaws.com/bucket/downloads/opencode-installer.zip.sig?...",
   "expires_in": 3600
 }
 ```
 
-The presigned URLs are valid for 1 hour. The S3 object keys are `downloads/opencode-installer.zip` and `downloads/opencode-installer.zip.sig`.
+The presigned URL is valid for 1 hour. The S3 object key is `downloads/opencode-installer.zip`.
 
-`opencode-auth update` verifies the Ed25519 signature in the `.sig` file against the public key compiled into the binary before it extracts the zip or runs `install.sh`. A missing, malformed or non-matching signature aborts the update. See [Update signing](../scripts/README.md#update-signing).
+### GET /v1/update/release
+
+Returns the signed release manifest and its detached Ed25519 signature, verbatim from `downloads/release.json` and `downloads/release.json.sig`.
+
+**Response** (200):
+```json
+{
+  "manifest": "{\"version\":\"1.3.0\",\"zip_sha256\":\"...\",\"config_version\":24,\"config_patch_sha256\":\"...\"}\n",
+  "signature": "<base64 Ed25519 signature over the manifest bytes>"
+}
+```
+
+**Response** (404): no signed release has been published.
+
+`opencode-auth` verifies the signature against the public keys compiled into the binary before it trusts anything else:
+- `opencode-auth update` refuses a release that isn't newer than the installed version (no downgrade or replay), and checks the zip against `zip_sha256` before extracting it or running `install.sh`.
+- Config patches (`/v1/update/config`) are applied only when their exact bytes match `config_patch_sha256` and their `config_version` matches the manifest.
+
+See [Update signing](../scripts/README.md#update-signing).
 
 ### GET /v1/update/config
 

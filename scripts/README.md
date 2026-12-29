@@ -204,7 +204,16 @@ Builds the `opencode-auth` binaries, packages `opencode-installer.zip`, signs it
 
 ### Update signing
 
-`opencode-auth update` only installs a package whose Ed25519 signature matches the public key compiled into the running binary. The zip and its detached signature (`opencode-installer.zip.sig`) are fetched through `/v1/update/download-url`. A tampered package, a package served by anyone without the private key, or a missing signature is rejected before `install.sh` runs.
+`publish-distribution.sh` signs a small release manifest, `release.json`:
+
+```json
+{"version": "1.3.0", "zip_sha256": "...", "config_version": 24, "config_patch_sha256": "..."}
+```
+
+`opencode-auth` fetches it with its detached signature from `/v1/update/release` and verifies it against the public keys compiled into the binary.
+- **Self-update** installs only a release newer than the running binary (so no downgrade or replay), and only a zip whose SHA-256 matches. The zip is verified and extracted from the same in-memory bytes.
+- **Config patches** are applied only when their bytes and `config_version` match the manifest. Patches are applied silently and can rewrite `opencode.json` and `config.json`, so this matters as much as the installer.
+- A missing, malformed or non-matching signature, a hash mismatch, or a build with no public keys refuses the update and skips the patch.
 
 The private key lives in Secrets Manager (`opencode/<env>/update-signing-key` by default; override with `--signing-secret-id`). Create it once per environment:
 
@@ -216,10 +225,19 @@ go -C auth/opencode-auth run ./cmd/sign-update keygen | \
     --secret-string file:///dev/stdin
 ```
 
-`publish-distribution.sh` derives the public key from the secret, compiles it into the binaries (`-ldflags -X main.updatePublicKey=...`), signs the zip and checks the signature before uploading. The private key is passed to the signer on stdin, never as an argument.
+The script builds `cmd/sign-update` once, derives the public key from the secret, compiles it into the binaries (`-ldflags -X main.updatePublicKeys=...`), writes and signs `release.json`, checks the signature, and uploads `config-patch.json`, `release.json` and `release.json.sig`. The private key reaches the signer on stdin, never as an argument. If the secret can't be read, the AWS error is shown.
 
-- Without the secret, the script stops. `--allow-unsigned` publishes anyway, but those binaries refuse to self-update and users must reinstall from the landing page.
-- Binaries released before update signing have no public key, so their self-update doesn't verify signatures. Ask users to reinstall once from the landing page to get a binary that does.
-- Rotating the key means existing binaries reject new packages. Users reinstall once after a rotation.
-- Restrict `secretsmanager:GetSecretValue` on the secret to the people and roles that publish releases.
+End users need no AWS access: the public keys are in the binary and the router serves the manifest and presigned downloads.
 
+**Key rotation.** Binaries accept any of their compiled-in keys. To rotate without forcing a reinstall:
+1. Generate the next key and keep it ready, without switching the secret yet.
+2. Publish a release with `--extra-public-keys <next public key>`. Its binaries accept both keys.
+3. Once users have updated, put the next key into the secret. Later releases are signed with it.
+
+Binaries that never received the next key need one manual reinstall.
+
+**Unsigned publishing.** Without the secret the script stops. `--allow-unsigned` publishes anyway and deletes any previous `release.json` / `release.json.sig` from the bucket. Those binaries refuse self-update and config patches, and users reinstall from the landing page.
+
+**Upgrading from unsigned releases.** Binaries released before signing don't check signatures. They apply unsigned config patches and update without verification. Ask users to reinstall once from the landing page so they get a binary with the public key.
+
+Restrict `secretsmanager:GetSecretValue` on the secret to the people and roles that publish releases.

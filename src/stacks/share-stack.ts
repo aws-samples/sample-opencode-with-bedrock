@@ -18,7 +18,7 @@ import { Construct } from 'constructs';
 
 export interface ShareStackProps extends cdk.StackProps {
   environment: string;
-  shareDomain: string;     // e.g., share.oc.3pmod.dev
+  shareDomain: string;     // e.g., share.oc.example.com
   hostedZoneId: string;
   hostedZoneName: string;
 }
@@ -80,7 +80,7 @@ export class ShareStack extends cdk.Stack {
       `/opencode/${props.environment}/network/public-route-table-ids`
     );
 
-    // Shared certificate (*.oc.3pmod.dev — covers share.oc.3pmod.dev)
+    // Shared certificate (*.oc.example.com — covers share.oc.example.com)
     const certificateArn = ssm.StringParameter.valueFromLookup(
       this,
       `/opencode/${props.environment}/shared/certificate-arn`
@@ -400,7 +400,7 @@ export class ShareStack extends cdk.Stack {
     });
 
     // ================================================================
-    // Dedicated Share ALB — share.oc.3pmod.dev
+    // Dedicated Share ALB — shareDomain
     // ================================================================
 
     // Security group
@@ -446,7 +446,7 @@ export class ShareStack extends cdk.Stack {
 
     alb.logAccessLogs(albAccessLogsBucket, 'share-alb');
 
-    // Route53 DNS — share.oc.3pmod.dev -> ALB
+    // Route53 DNS — shareDomain -> ALB
     new route53.ARecord(this, 'ShareDnsRecord', {
       zone: hostedZone,
       recordName: props.shareDomain,

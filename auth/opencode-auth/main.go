@@ -19,6 +19,7 @@ import (
 	"github.com/aws-samples/sample-opencode-with-bedrock/auth/opencode-auth/config"
 	"github.com/aws-samples/sample-opencode-with-bedrock/auth/opencode-auth/configpatch"
 	"github.com/aws-samples/sample-opencode-with-bedrock/auth/opencode-auth/proxy"
+	"github.com/aws-samples/sample-opencode-with-bedrock/auth/opencode-auth/signing"
 	updatepkg "github.com/aws-samples/sample-opencode-with-bedrock/auth/opencode-auth/update"
 	versionpkg "github.com/aws-samples/sample-opencode-with-bedrock/auth/opencode-auth/version"
 	"github.com/spf13/cobra"
@@ -28,6 +29,11 @@ var (
 	cfg           *config.Config
 	version       = "dev"
 	noUpdateCheck bool
+	// updatePublicKey is the base64 Ed25519 public key that self-updates must
+	// be signed with. Set at build time:
+	//   -ldflags "-X main.updatePublicKey=<base64>"
+	// When empty, self-update is disabled and users reinstall manually.
+	updatePublicKey = ""
 )
 
 func main() {
@@ -882,6 +888,14 @@ by running install.sh from the downloaded package.`,
 	return cmd
 }
 
+// manualDownloadHint returns where users can fetch the installer by hand.
+func manualDownloadHint(info *versionpkg.UpdateInfo) string {
+	if info != nil && info.DownloadURL != "" {
+		return info.DownloadURL
+	}
+	return "your distribution landing page"
+}
+
 func runUpdate(checkOnly, configOnly bool) error {
 	// Load config
 	openCodeConfig, err := config.LoadOpenCodeConfig()
@@ -944,6 +958,11 @@ func runUpdate(checkOnly, configOnly bool) error {
 		return nil
 	}
 
+	pub, err := signing.ParsePublicKey(updatePublicKey)
+	if err != nil {
+		return fmt.Errorf("%w\nDownload the installer from %s and run install.sh to update", err, manualDownloadHint(info))
+	}
+
 	fmt.Printf("Updating opencode-auth v%s → v%s\n", info.Current, info.Latest)
 
 	// Need proxy for download URL
@@ -959,7 +978,7 @@ func runUpdate(checkOnly, configOnly bool) error {
 		return fmt.Errorf("failed to get download URL: %w", err)
 	}
 
-	// Download the installer zip
+	// Download the installer zip and its detached signature
 	fmt.Fprintf(os.Stderr, "Downloading installer...\n")
 	zipPath, err := updatepkg.DownloadZip(dlResp.DownloadURL)
 	if err != nil {
@@ -967,12 +986,17 @@ func runUpdate(checkOnly, configOnly bool) error {
 	}
 	defer os.Remove(zipPath)
 
+	sig, err := updatepkg.DownloadSignature(dlResp.SignatureURL)
+	if err != nil {
+		return fmt.Errorf("signature download failed: %w", err)
+	}
+
 	// Extract and run install.sh
 	// Note: install.sh stops the proxy during binary replacement, which will
 	// briefly disconnect any active oc session. We restart the proxy afterward
 	// so the session can reconnect automatically.
-	fmt.Fprintf(os.Stderr, "Installing update...\n")
-	if err := updatepkg.ExtractAndInstall(zipPath); err != nil {
+	fmt.Fprintf(os.Stderr, "Verifying signature and installing update...\n")
+	if err := updatepkg.VerifyAndInstall(pub, zipPath, sig); err != nil {
 		return fmt.Errorf("installation failed: %w", err)
 	}
 

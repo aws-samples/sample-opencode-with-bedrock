@@ -15,6 +15,9 @@ MINIMUM_VERSION=""
 CONFIG_VERSION=""
 CRITICAL="false"
 MESSAGE=""
+# Secrets Manager secret holding the Ed25519 update-signing key (see usage)
+SIGNING_SECRET_ID="${SIGNING_SECRET_ID:-}"
+ALLOW_UNSIGNED="false"
 
 # Colors for output
 RED='\033[0;31m'
@@ -43,7 +46,22 @@ Options:
     --config-version N             Config patch version number (integer)
     --critical                     Mark this release as critical (security fix)
     --message MESSAGE              Release message shown to users
+    --signing-secret-id ID         Secrets Manager secret with the update-signing key
+                                   (default: opencode/<environment>/update-signing-key)
+    --allow-unsigned               Publish without a signing key. Binaries built this way
+                                   refuse to self-update; users reinstall manually.
     --help                         Show this help message
+
+Update signing:
+    opencode-auth verifies an Ed25519 signature on the installer zip before it
+    runs install.sh. Create the signing key once per environment:
+
+        go -C auth/opencode-auth run ./cmd/sign-update keygen | \\
+          aws secretsmanager create-secret --name opencode/<environment>/update-signing-key \\
+            --description "opencode-auth update signing key" --secret-string file:///dev/stdin
+
+    The public key is derived from the secret and compiled into the binaries,
+    so rotating the secret requires users to reinstall once.
 
 Examples:
     $(basename "$0") --profile opencode
@@ -82,6 +100,14 @@ while [[ $# -gt 0 ]]; do
             ;;
         --critical)
             CRITICAL="true"
+            shift
+            ;;
+        --signing-secret-id)
+            SIGNING_SECRET_ID="$2"
+            shift 2
+            ;;
+        --allow-unsigned)
+            ALLOW_UNSIGNED="true"
             shift
             ;;
         --message)
@@ -127,7 +153,7 @@ build_binaries() {
     print_info "Building opencode-auth binaries..."
 
     local go_dir="$PROJECT_ROOT/auth/opencode-auth"
-    local ldflags="-s -w -X main.version=${VERSION}"
+    local ldflags="-s -w -X main.version=${VERSION} -X main.updatePublicKey=${UPDATE_PUBLIC_KEY}"
 
     local targets=(
         "darwin:amd64"
@@ -169,6 +195,29 @@ echo "Configuration:"
 echo "  Profile: $PROFILE"
 echo "  Region:  $REGION"
 echo "  Version: $VERSION"
+echo ""
+
+# Load the update-signing key. The public key is derived from it so the
+# binaries and the signature can never disagree.
+SIGNING_SECRET_ID="${SIGNING_SECRET_ID:-opencode/${ENVIRONMENT}/update-signing-key}"
+SIGNING_KEY=""
+UPDATE_PUBLIC_KEY=""
+print_info "Loading update-signing key from Secrets Manager ($SIGNING_SECRET_ID)..."
+if SIGNING_KEY=$(aws secretsmanager get-secret-value \
+        --secret-id "$SIGNING_SECRET_ID" \
+        --profile "$PROFILE" \
+        --region "$REGION" \
+        --query SecretString --output text 2>/dev/null) && [[ -n "$SIGNING_KEY" ]]; then
+    UPDATE_PUBLIC_KEY=$(printf '%s' "$SIGNING_KEY" | go -C "$PROJECT_ROOT/auth/opencode-auth" run ./cmd/sign-update pubkey)
+    echo "  Update public key: $UPDATE_PUBLIC_KEY"
+elif [[ "$ALLOW_UNSIGNED" == "true" ]]; then
+    SIGNING_KEY=""
+    print_warning "  No signing key; publishing UNSIGNED. These binaries will refuse to self-update."
+else
+    print_error "Could not read signing secret $SIGNING_SECRET_ID."
+    echo "Create it once (see --help, 'Update signing'), or pass --allow-unsigned."
+    exit 1
+fi
 echo ""
 
 # Step 0: Build binaries from source
@@ -325,8 +374,30 @@ echo ""
 echo "  Created: $ZIP_PATH ($ZIP_SIZE)"
 echo ""
 
+# Sign the installer zip (detached Ed25519 signature, base64)
+SIG_PATH="${ZIP_PATH}.sig"
+rm -f "$SIG_PATH"
+if [[ -n "$SIGNING_KEY" ]]; then
+    echo "  Signing $ZIP_NAME..."
+    printf '%s' "$SIGNING_KEY" | go -C "$PROJECT_ROOT/auth/opencode-auth" run ./cmd/sign-update sign "$ZIP_PATH" > "$SIG_PATH"
+    go -C "$PROJECT_ROOT/auth/opencode-auth" run ./cmd/sign-update verify "$UPDATE_PUBLIC_KEY" "$ZIP_PATH" "$SIG_PATH" >/dev/null
+    print_success "  Signature verified"
+fi
+unset SIGNING_KEY
+
 # Step 2: Upload to S3
 print_info "Step 2: Uploading to S3..."
+
+# The zip and its signature are two S3 objects, so a client downloading
+# mid-publish can see a mismatched pair and reject the update. That fails safe;
+# the next update check succeeds.
+if [[ -f "$SIG_PATH" ]]; then
+    echo "  Uploading ${ZIP_NAME}.sig..."
+    aws s3 cp "$SIG_PATH" "s3://$BUCKET/downloads/${ZIP_NAME}.sig" \
+        --profile "$PROFILE" \
+        --region "$REGION" \
+        --content-type "text/plain"
+fi
 
 # Create downloads prefix if needed
 echo "  Uploading $ZIP_NAME..."

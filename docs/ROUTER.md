@@ -664,17 +664,20 @@ Two unauthenticated endpoints that allow clients (including those with expired t
 
 **Source**: `main.py:1576-1615`
 
-Returns a presigned S3 URL for the installer package.
+Returns presigned S3 URLs for the installer package and its detached signature.
 
 **Response** (200):
 ```json
 {
   "download_url": "https://s3.amazonaws.com/bucket/downloads/opencode-installer.zip?...",
+  "signature_url": "https://s3.amazonaws.com/bucket/downloads/opencode-installer.zip.sig?...",
   "expires_in": 3600
 }
 ```
 
-The presigned URL is valid for 1 hour. The S3 object key is `downloads/opencode-installer.zip`.
+The presigned URLs are valid for 1 hour. The S3 object keys are `downloads/opencode-installer.zip` and `downloads/opencode-installer.zip.sig`.
+
+`opencode-auth update` verifies the Ed25519 signature in the `.sig` file against the public key compiled into the binary before it extracts the zip or runs `install.sh`. A missing, malformed or non-matching signature aborts the update. See [Update signing](../scripts/README.md#update-signing).
 
 ### GET /v1/update/config
 

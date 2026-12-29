@@ -193,3 +193,33 @@ AuthStack reads these at deploy time — no env vars or `-c` flags required. See
 ```bash
 ./scripts/bootstrap-idp.sh <env> <client-id> <provider-name> <issuer-url> <client-secret>
 ```
+
+## publish-distribution.sh
+
+Builds the `opencode-auth` binaries, packages `opencode-installer.zip`, signs it, and uploads the distribution assets, `config-patch.json` and `version.json` to the distribution bucket. `deploy.sh distribution` runs it for you.
+
+```bash
+./scripts/publish-distribution.sh --profile <profile> --environment <env> --version X.Y.Z
+```
+
+### Update signing
+
+`opencode-auth update` only installs a package whose Ed25519 signature matches the public key compiled into the running binary. The zip and its detached signature (`opencode-installer.zip.sig`) are fetched through `/v1/update/download-url`. A tampered package, a package served by anyone without the private key, or a missing signature is rejected before `install.sh` runs.
+
+The private key lives in Secrets Manager (`opencode/<env>/update-signing-key` by default; override with `--signing-secret-id`). Create it once per environment:
+
+```bash
+go -C auth/opencode-auth run ./cmd/sign-update keygen | \
+  aws secretsmanager create-secret \
+    --name opencode/<env>/update-signing-key \
+    --description "opencode-auth update signing key" \
+    --secret-string file:///dev/stdin
+```
+
+`publish-distribution.sh` derives the public key from the secret, compiles it into the binaries (`-ldflags -X main.updatePublicKey=...`), signs the zip and checks the signature before uploading. The private key is passed to the signer on stdin, never as an argument.
+
+- Without the secret, the script stops. `--allow-unsigned` publishes anyway, but those binaries refuse to self-update and users must reinstall from the landing page.
+- Binaries released before update signing have no public key, so their self-update doesn't verify signatures. Ask users to reinstall once from the landing page to get a binary that does.
+- Rotating the key means existing binaries reject new packages. Users reinstall once after a rotation.
+- Restrict `secretsmanager:GetSecretValue` on the secret to the people and roles that publish releases.
+

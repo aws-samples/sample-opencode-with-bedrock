@@ -2,6 +2,9 @@ package update
 
 import (
 	"archive/zip"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -158,7 +161,7 @@ func TestExtractAndInstall_MissingInstallSh(t *testing.T) {
 	tmpFile.Write(zipContent)
 	tmpFile.Close()
 
-	err = ExtractAndInstall(tmpFile.Name())
+	err = extractAndInstall(tmpFile.Name())
 	if err == nil {
 		t.Error("expected error when install.sh is missing")
 	}
@@ -172,9 +175,108 @@ func TestExtractAndInstall_WindowsUnsupported(t *testing.T) {
 		t.Skip("this test only runs on Windows")
 	}
 
-	err := ExtractAndInstall("/tmp/nonexistent.zip")
+	err := extractAndInstall("/tmp/nonexistent.zip")
 	if err == nil {
 		t.Error("expected error on Windows")
+	}
+}
+
+// writeSignedZip writes a zip whose install.sh creates marker, and returns
+// the zip path, the marker path, and a base64 signature over the zip by priv.
+func writeSignedZip(t *testing.T, priv ed25519.PrivateKey) (zipPath, marker string, sig []byte) {
+	t.Helper()
+	marker = filepath.Join(t.TempDir(), "install-ran")
+	content := createTestZip(t, map[string]string{
+		"install.sh": "#!/bin/bash\ntouch '" + marker + "'\n",
+	})
+	zipPath = filepath.Join(t.TempDir(), "pkg.zip")
+	if err := os.WriteFile(zipPath, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sig = []byte(base64.StdEncoding.EncodeToString(ed25519.Sign(priv, content)) + "\n")
+	return zipPath, marker, sig
+}
+
+func TestVerifyAndInstall_ValidSignatureRunsInstaller(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("self-update not supported on Windows")
+	}
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	zipPath, marker, sig := writeSignedZip(t, priv)
+
+	if err := VerifyAndInstall(pub, zipPath, sig); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("install.sh did not run: %v", err)
+	}
+}
+
+func TestVerifyAndInstall_WrongKeyDoesNotRunInstaller(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("self-update not supported on Windows")
+	}
+	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+	otherPub, _, _ := ed25519.GenerateKey(rand.Reader)
+	zipPath, marker, sig := writeSignedZip(t, priv)
+
+	if err := VerifyAndInstall(otherPub, zipPath, sig); err == nil {
+		t.Fatal("expected signature error")
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("install.sh ran despite an invalid signature")
+	}
+}
+
+func TestVerifyAndInstall_TamperedZipDoesNotRunInstaller(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("self-update not supported on Windows")
+	}
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	zipPath, marker, sig := writeSignedZip(t, priv)
+
+	f, err := os.OpenFile(zipPath, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Write([]byte("x"))
+	f.Close()
+
+	if err := VerifyAndInstall(pub, zipPath, sig); err == nil {
+		t.Fatal("expected signature error for tampered zip")
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("install.sh ran for a tampered package")
+	}
+}
+
+func TestVerifyAndInstall_GarbageSignature(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	zipPath, _, _ := writeSignedZip(t, priv)
+	if err := VerifyAndInstall(pub, zipPath, []byte("not-a-signature")); err == nil {
+		t.Fatal("expected error for malformed signature")
+	}
+}
+
+func TestDownloadSignature(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/missing" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Write([]byte("c2ln\n"))
+	}))
+	defer srv.Close()
+
+	got, err := DownloadSignature(srv.URL + "/ok")
+	if err != nil || string(got) != "c2ln\n" {
+		t.Fatalf("got %q, %v", got, err)
+	}
+	if _, err := DownloadSignature(srv.URL + "/missing"); err == nil {
+		t.Fatal("expected error on 404")
+	}
+	if _, err := DownloadSignature(""); err == nil {
+		t.Fatal("expected error when server omits the signature URL")
 	}
 }
 

@@ -459,7 +459,7 @@ publish_distribution_assets() {
     log_info "Publishing Distribution Assets to S3"
     log_info "======================================"
 
-    "$SCRIPT_DIR/publish-distribution.sh" --profile "${AWS_PROFILE:-default}" --region "$AWS_REGION"
+    "$SCRIPT_DIR/publish-distribution.sh" --profile "${AWS_PROFILE:-default}" --region "$AWS_REGION" --environment "$ENVIRONMENT"
 }
 
 # ─── Share Feature ────────────────────────────────────────

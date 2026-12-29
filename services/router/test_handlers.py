@@ -796,7 +796,7 @@ class TestUpdateDownloadUrl:
 
         req = _make_mock_request()
         mock_s3 = MagicMock()
-        mock_s3.generate_presigned_url.return_value = "https://s3.example.com/signed"
+        mock_s3.generate_presigned_url.side_effect = lambda op, Params, ExpiresIn: f"https://s3.example.com/{Params['Key']}"
         mock_boto3 = MagicMock()
         mock_boto3.client.return_value = mock_s3
         with (
@@ -806,7 +806,8 @@ class TestUpdateDownloadUrl:
             resp = _run(main.update_download_url(req))
         assert resp.status == 200
         body = _json_body(resp)
-        assert body["download_url"] == "https://s3.example.com/signed"
+        assert body["download_url"] == "https://s3.example.com/downloads/opencode-installer.zip"
+        assert body["signature_url"] == "https://s3.example.com/downloads/opencode-installer.zip.sig"
         assert body["expires_in"] == 3600
 
     def test_s3_error_returns_500(self):

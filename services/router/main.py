@@ -2149,17 +2149,23 @@ async def update_download_url(request):
 
         def _generate():
             s3 = boto3.client("s3", config=BotoConfig(signature_version="s3v4"))
-            return s3.generate_presigned_url(
-                "get_object",
-                Params={
-                    "Bucket": DISTRIBUTION_BUCKET,
-                    "Key": "downloads/opencode-installer.zip",
-                },
-                ExpiresIn=3600,
+
+            def _url(key):
+                return s3.generate_presigned_url(
+                    "get_object",
+                    Params={"Bucket": DISTRIBUTION_BUCKET, "Key": key},
+                    ExpiresIn=3600,
+                )
+
+            # The client verifies the zip against the detached Ed25519
+            # signature before extracting it.
+            return (
+                _url("downloads/opencode-installer.zip"),
+                _url("downloads/opencode-installer.zip.sig"),
             )
 
-        url = await loop.run_in_executor(_executor, _generate)
-        return web.json_response({"download_url": url, "expires_in": 3600})
+        url, signature_url = await loop.run_in_executor(_executor, _generate)
+        return web.json_response({"download_url": url, "signature_url": signature_url, "expires_in": 3600})
     except Exception as e:
         log.error("Failed to generate download URL", extra={"error": str(e)})
         return web.json_response(

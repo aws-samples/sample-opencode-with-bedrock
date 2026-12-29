@@ -446,13 +446,17 @@ print_info "Step 3: Signing release manifest..."
 RELEASE_PATH="$ASSETS_DIR/release.json"
 rm -f "$RELEASE_PATH" "${RELEASE_PATH}.sig"
 PUBLISH_MANIFEST="false"
+SKIP_CONFIG_PATCH_UPLOAD="false"
 if [[ -z "$SIGNING_KEY" ]]; then
     print_warning "  Unsigned publish: no release manifest."
 elif [[ "$VERSION" == "dev" ]]; then
     # A "dev" build has no comparable version; signing it would replace the
-    # real release manifest and make every client refuse self-update.
-    print_warning "  VERSION=dev: leaving the published release.json unchanged."
-    print_warning "  Clients keep the last signed release; this config patch won't apply until the next versioned publish."
+    # real release manifest and make every client refuse self-update. Also
+    # keep the published config patch: overwriting it would no longer match
+    # the signed manifest, and clients would apply no patch at all.
+    SKIP_CONFIG_PATCH_UPLOAD="true"
+    print_warning "  VERSION=dev: leaving the published release.json and config-patch.json unchanged."
+    print_warning "  Config and model changes reach clients only with a versioned publish (--version X.Y.Z)."
 else
     echo "  v${VERSION}, environment ${ENVIRONMENT}, config_version ${CONFIG_VERSION}"
     "$SIGN_TOOL" manifest "$VERSION" "$ZIP_PATH" "$CONFIG_VERSION" "$CONFIG_PATCH_PATH" "$ENVIRONMENT" > "$RELEASE_PATH"
@@ -489,11 +493,15 @@ for binary in "$ASSETS_DIR"/opencode-auth-*; do
         --content-type "application/octet-stream"
 done
 
-echo "  Uploading config-patch.json..."
-aws s3 cp "$CONFIG_PATCH_PATH" "s3://$BUCKET/downloads/config-patch.json" \
-    --profile "$PROFILE" \
-    --region "$REGION" \
-    --content-type "application/json"
+if [[ "$SKIP_CONFIG_PATCH_UPLOAD" == "true" ]]; then
+    echo "  Skipping config-patch.json (dev publish keeps the signed one)"
+else
+    echo "  Uploading config-patch.json..."
+    aws s3 cp "$CONFIG_PATCH_PATH" "s3://$BUCKET/downloads/config-patch.json" \
+        --profile "$PROFILE" \
+        --region "$REGION" \
+        --content-type "application/json"
+fi
 
 # The zip, patch and manifest are separate S3 objects, so a client checking
 # mid-publish can see a mismatched set and refuse the update. That fails
@@ -574,8 +582,12 @@ print(json.dumps(manifest, indent=2))
     if [[ -n "$MESSAGE" ]]; then
         echo "    message:        $MESSAGE"
     fi
+elif [[ "$SKIP_CONFIG_PATCH_UPLOAD" == "true" ]]; then
+    # Signed dev publish: the config patch wasn't uploaded, so don't advertise
+    # a new config_version either.
+    echo "  version.json unchanged (dev publish)"
 else
-    # Even for dev, update config_version in existing version.json so config patches get picked up
+    # Unsigned dev publish: update config_version in existing version.json so config patches get picked up
     EXISTING_MANIFEST=$(aws s3 cp "s3://$BUCKET/downloads/version.json" - \
         --profile "$PROFILE" \
         --region "$REGION" 2>/dev/null || echo "")

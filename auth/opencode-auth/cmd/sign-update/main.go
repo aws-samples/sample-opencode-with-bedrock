@@ -122,7 +122,7 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 		return err
 	case "verify":
 		if len(args) != 4 {
-			return fmt.Errorf("usage: sign-update verify <pubkey> <file> <sigfile>")
+			return fmt.Errorf("usage: sign-update verify <pubkeys> <file> <sigfile> (pubkeys: comma-separated)")
 		}
 		keys, err := signing.ParsePublicKeys(args[1])
 		if err != nil {

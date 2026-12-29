@@ -174,6 +174,8 @@ See [scripts/README.md](scripts/README.md) for detailed usage.
 
 **Note:** The OIDC ALB client secret is created automatically when you run `./scripts/deploy.sh auth` (Cognito mode). For external OIDC providers, `./scripts/setup.sh` handles secret creation during the interactive setup.
 
+**Note:** Publishing the client distribution needs an update-signing key in Secrets Manager (`opencode/<env>/update-signing-key`). `opencode-auth` only installs updates and config patches signed with it. `./scripts/deploy.sh` offers to create the key the first time; see [Update signing](scripts/README.md#update-signing).
+
 ### 4. Deploy (Manual)
 
 If you prefer manual deployment:

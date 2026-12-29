@@ -108,12 +108,17 @@ Deploys ECS Fargate service with the Bedrock proxy router, JWT ALB, and listener
 
 ### Phase 4: Distribution
 
-Deploys the landing page Lambda, S3 assets bucket, and OIDC ALB for browser authentication.
+Deploys the landing page Lambda, S3 assets bucket, and OIDC ALB for browser authentication, and publishes the distribution assets.
+
+Publishing needs the update-signing secret `opencode/<env>/update-signing-key`. If it's missing, `deploy.sh` offers to create it; to create it yourself, see [Update signing](../scripts/README.md#update-signing).
 
 ```bash
 ./scripts/deploy.sh distribution
+GOPROXY=direct ./scripts/publish-distribution.sh --version X.Y.Z   # signed, versioned release
 ```
 
+- [ ] Update-signing secret `opencode/<env>/update-signing-key` exists
+- [ ] Versioned release published (`release.json` + `release.json.sig` in the bucket)
 - [ ] Distribution stack deployed
 - [ ] Landing page accessible
 - [ ] OIDC browser auth working
@@ -182,7 +187,7 @@ Verify OIDC SSM parameters exist and the JWKS endpoint is reachable:
 For external providers, confirm callback URLs match your domain configuration.
 
 ### Distribution stack fails
-The distribution stack requires the ALB client secret in Secrets Manager. For Cognito mode, `deploy.sh auth` creates this automatically. For external providers, run `./scripts/setup.sh` or create the secret manually.
+If `deploy.sh distribution` stops at "Could not read signing secret", create the update-signing secret (see [Update signing](../scripts/README.md#update-signing)) and re-run. The distribution stack itself requires the ALB client secret in Secrets Manager. For Cognito mode, `deploy.sh auth` creates this automatically. For external providers, run `./scripts/setup.sh` or create the secret manually.
 
 > **Tip:** Run `/troubleshoot` in opencode for interactive diagnosis.
 

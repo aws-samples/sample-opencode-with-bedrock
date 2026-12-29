@@ -56,9 +56,13 @@ Execute each phase by running the corresponding `deploy.sh` subcommand. After ea
 ./scripts/deploy.sh distribution
 ```
 
-**What it does:** Deploys the landing page Lambda function, S3 assets bucket, and OIDC ALB for browser-based authentication.
+**What it does:** Publishes the distribution assets, then deploys the landing page Lambda function, S3 assets bucket, and OIDC ALB for browser-based authentication.
+
+**Before:** Publishing needs the update-signing secret `opencode/<env>/update-signing-key`. If it's missing, `deploy.sh` asks whether to create it. Answer yes on a first deploy. After the stack is up, publish a signed release with `GOPROXY=direct ./scripts/publish-distribution.sh --version X.Y.Z`: `deploy.sh` publishes `dev`, which doesn't sign a release or update the config patch.
 
 **Verify:** Check that:
+- The Secrets Manager secret `opencode/<env>/update-signing-key` exists
+- `release.json` and `release.json.sig` are in the bucket under `downloads/` after the versioned publish
 - The CloudFormation stack `OpenCodeDistribution-<env>` deployed successfully
 - The web endpoint responds
 

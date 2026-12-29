@@ -228,7 +228,11 @@ go -C auth/opencode-auth run ./cmd/sign-update keygen | \
 
 The script builds `cmd/sign-update` once and derives the public key from the secret. It checks the full key list (including `--extra-public-keys`) before building anything, then compiles the keys and environment into the binaries. It builds `config-patch.json`, writes, signs and verifies `release.json`, and only then uploads: zip, binaries, config patch, and the manifest last. A signing failure therefore never leaves new artifacts in the bucket. The private key reaches the signer on stdin, never as an argument. If the secret can't be read, the AWS error is shown.
 
-**`VERSION=dev` publishes** (the default, e.g. from `deploy.sh distribution`) don't touch `release.json`. Signing a non-comparable version would replace the real manifest and make every client refuse self-update. The new zip and config patch then don't match the last signed manifest, so clients refuse the update and skip the patch until the next versioned publish (`--version X.Y.Z`).
+**`VERSION=dev` publishes** (the default, e.g. from `deploy.sh distribution`) leave `release.json`, `config-patch.json` and `version.json` unchanged. Signing a non-comparable version would replace the real manifest and make every client refuse self-update, and a new unsigned patch wouldn't match the signed one. Clients keep the last signed release and patch. Model and config changes reach them only with a versioned publish (`--version X.Y.Z`).
+
+**First deploy.** `deploy.sh distribution` and `deploy.sh publish` check for the secret and offer to create it. If you decline, they stop before deploying, because the publish step can't run without it.
+
+**Wrong `--environment`.** Existing clients refuse both the update and the config patch from a release signed for another environment, so they stay on what they run. That's intended. The binaries in that release are also built for the wrong environment: anyone who installs them by hand from the landing page gets a client that refuses this environment's releases. To recover, publish again with the correct `--environment` and a **higher** `--version` than the bad one, then ask anyone who installed manually in the meantime to reinstall.
 
 End users need no AWS access: the public keys are in the binary and the router serves the manifest and presigned downloads.
 
